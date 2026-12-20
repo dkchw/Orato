@@ -1,5 +1,6 @@
 # Orato V2 Implementation Progress
 
+Release version: **`v3.0.0`** (because `v2.0.0` was already tagged and released at `66e3205`; internal `OratoV2`/`orato_v2_core` names remain unchanged for continuity).
 Branch: `feat/orato-v2` (branched from `66e3205813705289542a4abbd9e5e4882f037ee3`).
 Handoff reference directory `Orato-v2-Handoff/` remains untouched, untracked, and excluded from `flake.nix`.
 

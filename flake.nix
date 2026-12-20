@@ -13,7 +13,7 @@
       in {
         packages.default = pkgs.stdenv.mkDerivation {
           pname = "orato";
-          version = "2.0.0";
+          version = "3.0.0";
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
