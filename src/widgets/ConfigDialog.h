@@ -74,6 +74,13 @@ private:
 
     // Conversation & Cloud Tab Widgets
     int m_convTabIndex = -1;
+    QLineEdit *m_sophonKeyEdit = nullptr;
+    QLineEdit *m_sonioxKeyEdit = nullptr;
+    QLineEdit *m_openRouterKeyEdit = nullptr;
+    QLabel *m_sophonKeyStatusLabel = nullptr;
+    QLabel *m_sonioxKeyStatusLabel = nullptr;
+    QLabel *m_openRouterKeyStatusLabel = nullptr;
+    QCheckBox *m_saveKeysToKeyringCheck = nullptr;
     QLineEdit *m_sophonEndpointEdit = nullptr;
     QLineEdit *m_sophonModelEdit = nullptr;
     QLineEdit *m_sonioxEndpointEdit = nullptr;

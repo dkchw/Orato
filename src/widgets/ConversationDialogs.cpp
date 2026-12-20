@@ -389,7 +389,7 @@ AskAiPreviewDialog::AskAiPreviewDialog(ConversationController *controller,
     root->addWidget(new QLabel(tr("<b>Authorize ONE text request only.</b> Mic, Sophon, and Soniox stay OFF. Local notes are excluded by default."), this));
 
     auto *form = new QFormLayout();
-    m_modelEdit = new QLineEdit(m_controller ? m_controller->settings().openRouterModel : QStringLiteral("anthropic/claude-sonnet-4"), this);
+    m_modelEdit = new QLineEdit(m_controller ? m_controller->settings().openRouterModel : QStringLiteral("deepseek/deepseek-v4.1-flash-1214"), this);
     form->addRow(tr("Model:"), m_modelEdit);
     m_maxTokensSpin = new QSpinBox(this);
     m_maxTokensSpin->setRange(64, 4096);

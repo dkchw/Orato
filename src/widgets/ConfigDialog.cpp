@@ -5,6 +5,8 @@
 #include <QHBoxLayout>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QMessageBox>
+#include <QScrollArea>
 #include <QDateTime>
 #include <QFileInfo>
 #include <thread>
@@ -24,7 +26,7 @@ ConfigDialog::ConfigDialog(WhisperEngine *whisper,
     , m_convController(convController)
     , m_sidebarOnRight(sidebarOnRight) {
     setWindowTitle(tr("Orato — Whisper & Pocket TTS Configuration"));
-    resize(640, 520);
+    resize(700, 620);
     setStyleSheet("QDialog { background-color: #0f1013; color: #f8fafc; }");
 
     setupUi();
@@ -249,7 +251,10 @@ void ConfigDialog::openConversationTab() {
 }
 
 void ConfigDialog::setupConversationTab() {
-    auto *tab = new QWidget(this);
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *tab = new QWidget(scroll);
     auto *layout = new QVBoxLayout(tab);
     layout->setSpacing(10);
 
@@ -260,11 +265,70 @@ void ConfigDialog::setupConversationTab() {
     stLabel->setWordWrap(true);
     layout->addWidget(stLabel);
 
-    auto *keyBox = new QGroupBox(tr("Runtime Credentials (Env / Desktop Keyring — NEVER saved in session files)"), tab);
+    auto *keyBox = new QGroupBox(tr("API Keys (Session Memory / Desktop Keyring — NEVER saved in session files)"), tab);
     auto *kLay = new QFormLayout(keyBox);
-    kLay->addRow(tr("Sophon:"), new QLabel(OratoV2::SecretStore::keySourceDescription(OratoV2::SecretStore::Provider::Sophon), keyBox));
-    kLay->addRow(tr("Soniox:"), new QLabel(OratoV2::SecretStore::keySourceDescription(OratoV2::SecretStore::Provider::Soniox), keyBox));
-    kLay->addRow(tr("OpenRouter:"), new QLabel(OratoV2::SecretStore::keySourceDescription(OratoV2::SecretStore::Provider::OpenRouter), keyBox));
+    kLay->setSpacing(8);
+
+    auto addKeyRow = [&](const QString &label,
+                         OratoV2::SecretStore::Provider provider,
+                         QLineEdit *&editOut,
+                         QLabel *&statusOut) {
+        auto *rowWrap = new QVBoxLayout();
+        rowWrap->setSpacing(2);
+        auto *inputRow = new QHBoxLayout();
+        inputRow->setSpacing(6);
+
+        editOut = new QLineEdit(keyBox);
+        editOut->setEchoMode(QLineEdit::Password);
+        editOut->setClearButtonEnabled(true);
+        editOut->setPlaceholderText(
+            tr("Enter key (leave blank to keep current; env: %1)")
+                .arg(OratoV2::SecretStore::envVarName(provider)));
+        inputRow->addWidget(editOut, 1);
+
+        auto *showBtn = new QPushButton(tr("Show"), keyBox);
+        showBtn->setCheckable(true);
+        showBtn->setFixedWidth(54);
+        connect(showBtn, &QPushButton::toggled, this, [editOut, showBtn](bool checked) {
+            editOut->setEchoMode(checked ? QLineEdit::Normal : QLineEdit::Password);
+            showBtn->setText(checked ? tr("Hide") : tr("Show"));
+        });
+        inputRow->addWidget(showBtn);
+
+        auto *clearBtn = new QPushButton(tr("Clear"), keyBox);
+        clearBtn->setFixedWidth(54);
+        inputRow->addWidget(clearBtn);
+
+        statusOut = new QLabel(OratoV2::SecretStore::keySourceDescription(provider), keyBox);
+        statusOut->setStyleSheet("color: #94a3b8; font-size: 11px;");
+        connect(clearBtn, &QPushButton::clicked, this, [editOut, statusOut, provider]() {
+            editOut->clear();
+            OratoV2::SecretStore::clearRuntimeOverride(provider);
+            if (OratoV2::SecretStore::isKeyringToolAvailable()) {
+                OratoV2::SecretStore::removeFromKeyring(provider);
+            }
+            statusOut->setText(OratoV2::SecretStore::keySourceDescription(provider));
+        });
+
+        rowWrap->addLayout(inputRow);
+        rowWrap->addWidget(statusOut);
+        kLay->addRow(label, rowWrap);
+    };
+
+    addKeyRow(tr("Sophon:"), OratoV2::SecretStore::Provider::Sophon, m_sophonKeyEdit, m_sophonKeyStatusLabel);
+    addKeyRow(tr("Soniox:"), OratoV2::SecretStore::Provider::Soniox, m_sonioxKeyEdit, m_sonioxKeyStatusLabel);
+    addKeyRow(tr("OpenRouter:"), OratoV2::SecretStore::Provider::OpenRouter, m_openRouterKeyEdit, m_openRouterKeyStatusLabel);
+
+    const bool hasKeyring = OratoV2::SecretStore::isKeyringToolAvailable();
+    m_saveKeysToKeyringCheck = new QCheckBox(
+        hasKeyring
+            ? tr("Save entered keys to desktop keyring (secret-tool)")
+            : tr("Save entered keys to desktop keyring (unavailable: secret-tool not found — session memory only)"),
+        keyBox);
+    m_saveKeysToKeyringCheck->setEnabled(hasKeyring);
+    m_saveKeysToKeyringCheck->setChecked(hasKeyring);
+    kLay->addRow(QString(), m_saveKeysToKeyringCheck);
+
     layout->addWidget(keyBox);
 
     auto cfg = m_convController ? m_convController->settings() : OratoV2::ConversationSettings{};
@@ -302,7 +366,8 @@ void ConfigDialog::setupConversationTab() {
     layout->addLayout(form);
     layout->addStretch();
 
-    m_convTabIndex = m_tabWidget->addTab(tab, QIcon(":/icons/settings.svg"), tr("Conversation & Cloud"));
+    scroll->setWidget(tab);
+    m_convTabIndex = m_tabWidget->addTab(scroll, QIcon(":/icons/settings.svg"), tr("Conversation & Cloud"));
 }
 
 void ConfigDialog::onTestVoiceClicked() {
@@ -351,8 +416,34 @@ void ConfigDialog::onApplyClicked() {
         emit sidebarDockSideChanged(m_sidebarOnRight);
     }
 
-    // Apply Conversation & Cloud settings (no secrets stored!)
+    // Apply Conversation & Cloud settings (API keys stay in keyring or runtime memory only!)
     if (m_convController && m_sophonEndpointEdit) {
+        QStringList keyringWarnings;
+        const bool useKeyring = m_saveKeysToKeyringCheck && m_saveKeysToKeyringCheck->isEnabled() && m_saveKeysToKeyringCheck->isChecked();
+        auto applyKey = [&](OratoV2::SecretStore::Provider provider, const QString &name, QLineEdit *edit) {
+            if (!edit) return;
+            const QString val = edit->text().trimmed();
+            edit->clear();
+            if (val.isEmpty()) return;
+            if (useKeyring) {
+                QString err;
+                if (OratoV2::SecretStore::storeInKeyring(provider, val, &err)) {
+                    OratoV2::SecretStore::clearRuntimeOverride(provider);
+                } else {
+                    OratoV2::SecretStore::setRuntimeOverride(provider, val);
+                    keyringWarnings.append(tr("%1: %2 (kept in session memory instead)").arg(name, err));
+                }
+            } else {
+                OratoV2::SecretStore::setRuntimeOverride(provider, val);
+            }
+        };
+        applyKey(OratoV2::SecretStore::Provider::Sophon, tr("Sophon"), m_sophonKeyEdit);
+        applyKey(OratoV2::SecretStore::Provider::Soniox, tr("Soniox"), m_sonioxKeyEdit);
+        applyKey(OratoV2::SecretStore::Provider::OpenRouter, tr("OpenRouter"), m_openRouterKeyEdit);
+        if (!keyringWarnings.isEmpty()) {
+            QMessageBox::warning(this, tr("Keyring Unavailable"), keyringWarnings.join('\n'));
+        }
+
         auto cfg = m_convController->settings();
         cfg.sophonEndpoint = m_sophonEndpointEdit->text().trimmed();
         cfg.sophonModel = m_sophonModelEdit->text().trimmed();

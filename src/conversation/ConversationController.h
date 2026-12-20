@@ -47,7 +47,7 @@ struct ConversationSettings {
     QStringList sonioxLanguageHints = {QStringLiteral("de"), QStringLiteral("en"), QStringLiteral("vi")};
     QStringList sonioxVocabulary;
     QString openRouterEndpoint = QStringLiteral("https://openrouter.ai/api/v1/chat/completions");
-    QString openRouterModel = QStringLiteral("anthropic/claude-sonnet-4");
+    QString openRouterModel = QStringLiteral("deepseek/deepseek-v4.1-flash-1214");
     bool openRouterRequireZdr = true;
     bool openRouterDenyDataCollection = true;
     int openRouterMaxOutputTokens = 600;

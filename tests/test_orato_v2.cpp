@@ -590,7 +590,9 @@ void TestOratoV2::testFeedbackValidation() {
 }
 
 void TestOratoV2::testProtocolAdapters() {
-    // 1. OpenRouter payload privacy & structured output checks
+    // 1. OpenRouter payload privacy, default model & structured output checks
+    QCOMPARE(OpenRouterConfig{}.model, QString("deepseek/deepseek-v4.1-flash-1214"));
+    QCOMPARE(ConversationSettings{}.openRouterModel, QString("deepseek/deepseek-v4.1-flash-1214"));
     TextChatRequest tReq;
     tReq.userText = "Explain weil word order";
     tReq.config.requireZdr = true;

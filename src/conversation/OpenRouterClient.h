@@ -15,7 +15,7 @@ namespace OratoV2 {
 
 struct OpenRouterConfig {
     QString endpoint = QStringLiteral("https://openrouter.ai/api/v1/chat/completions");
-    QString model = QStringLiteral("anthropic/claude-sonnet-4");
+    QString model = QStringLiteral("deepseek/deepseek-v4.1-flash-1214");
     bool requireZdr = true;
     bool denyDataCollection = true;
     int maxOutputTokens = 600;

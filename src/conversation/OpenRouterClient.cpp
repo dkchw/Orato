@@ -173,7 +173,7 @@ bool OpenRouterClient::sendStreamingChat(quint64 runGeneration,
     abortActive();
 
     if (runtimeApiKey.trimmed().isEmpty()) {
-        if (errorOut) *errorOut = tr("No OpenRouter API key configured. Set OPENROUTER_API_KEY or configure desktop keyring.");
+        if (errorOut) *errorOut = tr("No OpenRouter API key configured. Enter it in Settings → Conversation & Cloud, set OPENROUTER_API_KEY, or configure the desktop keyring.");
         return false;
     }
     QUrl url(req.config.endpoint);
@@ -262,7 +262,7 @@ bool OpenRouterClient::sendFeedbackReview(quint64 runGeneration,
                                           const QString &runtimeApiKey,
                                           QString *errorOut) {
     if (runtimeApiKey.trimmed().isEmpty()) {
-        if (errorOut) *errorOut = tr("No OpenRouter API key configured.");
+        if (errorOut) *errorOut = tr("No OpenRouter API key configured. Enter it in Settings → Conversation & Cloud, set OPENROUTER_API_KEY, or configure the desktop keyring.");
         return false;
     }
     QUrl url(req.config.endpoint);

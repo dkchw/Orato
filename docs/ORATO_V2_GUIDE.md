@@ -22,7 +22,7 @@ Orato **never saves plaintext API keys** in `session.json`, conversation manifes
 | Soniox | Independent `stt-rt-v6` learner captions (`ORATO_ENABLE_CLOUD=ON`) | `wss://stt-rt.soniox.com/transcribe-websocket` | `SONIOX_API_KEY` | `account=soniox` |
 | OpenRouter | HTTPS streaming typed Ask AI + JSON-schema feedback | `https://openrouter.ai/api/v1/chat/completions` | `OPENROUTER_API_KEY` | `account=openrouter` |
 
-Check active key sources (without revealing values) under **Settings → Conversation & Cloud**, or click **Cloud Settings…** in the Conversation header.
+Check active key sources (without revealing values) or enter/clear keys directly under **Settings → Conversation & Cloud** (or click **Cloud Settings…** in the Conversation header). Entered keys are masked and stored only in the desktop keyring (when `secret-tool` is available and checked) or in runtime session memory until exit — never in plaintext session files. The default OpenRouter model is `deepseek/deepseek-v4.1-flash-1214`.
 
 - **OpenRouter privacy defaults**: Zero Data Retention (`zdr: true`), `data_collection: "deny"`, and `allow_fallbacks: false` are enabled by default and fail closed if the provider denies them.
 - **Soniox reconnect tokens**: held strictly in runtime memory only and redacted/omitted from disk logs and exports.
