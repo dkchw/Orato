@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <vector>
 #include <cstdint>
+#include "../conversation/ConversationTypes.h"
 
 class AudioRecorder : public QObject {
     Q_OBJECT
@@ -38,6 +39,12 @@ public:
     float inputGain() const { return m_inputGain; }
     void setInputGain(float gain) { m_inputGain = std::max(0.2f, std::min(gain, 10.0f)); }
 
+    // V2 Conversation streaming mode: bypasses growing m_rawPcmBuffer and 50ms whole-take
+    // conversion; emits each captured block ONCE via rawBlockCaptured before app gain!
+    void setConversationMode(bool enabled) { m_conversationMode = enabled; }
+    bool isConversationMode() const { return m_conversationMode; }
+    OratoV2::AudioFormatSpec currentFormatSpec() const;
+
 public slots:
     bool startRecording(const QAudioDevice &device = QAudioDevice(), bool appendMode = false);
     void pauseRecording();
@@ -48,6 +55,7 @@ signals:
     void stateChanged(AudioRecorder::State state);
     void durationChanged(qint64 ms);
     void liveAudioUpdated(const std::vector<float> &liveSamples, qint64 durationMs);
+    void rawBlockCaptured(const QByteArray &pcmBytes, const OratoV2::AudioFormatSpec &format, qint64 monoUs);
     void levelChanged(float peak, float rms);
     void recordingFinished(const QString &savedPath, qint64 durationMs);
     void errorOccurred(const QString &message);
@@ -61,6 +69,7 @@ private:
 
     State m_state = State::Stopped;
     bool m_appendMode = false;
+    bool m_conversationMode = false;
     QAudioDevice m_currentDevice;
     QAudioFormat m_audioFormat;
     QAudioSource *m_audioSource = nullptr;

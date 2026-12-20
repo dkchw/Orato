@@ -13,6 +13,7 @@
 #include "../whisper/ModelManager.h"
 #include "../tts/PocketTTSEngine.h"
 #include "../audio/AudioPlayer.h"
+#include "../conversation/ConversationController.h"
 
 class ConfigDialog : public QDialog {
     Q_OBJECT
@@ -23,10 +24,12 @@ public:
                           PocketTTSEngine *tts,
                           AudioPlayer *player,
                           bool sidebarOnRight,
-                          QWidget *parent = nullptr);
+                          QWidget *parent = nullptr,
+                          OratoV2::ConversationController *convController = nullptr);
     ~ConfigDialog() override = default;
 
     bool isSidebarOnRight() const;
+    void openConversationTab();
 
 signals:
     void sidebarDockSideChanged(bool onRight);
@@ -41,11 +44,13 @@ private:
     void setupWhisperTab();
     void setupTtsTab();
     void setupWorkspaceTab();
+    void setupConversationTab();
 
     WhisperEngine *m_whisper = nullptr;
     ModelManager *m_modelManager = nullptr;
     PocketTTSEngine *m_tts = nullptr;
     AudioPlayer *m_player = nullptr;
+    OratoV2::ConversationController *m_convController = nullptr;
     bool m_sidebarOnRight = false;
 
     QTabWidget *m_tabWidget = nullptr;
@@ -66,4 +71,19 @@ private:
     // Workspace Tab Widgets
     QRadioButton *m_dockLeftRadio = nullptr;
     QRadioButton *m_dockRightRadio = nullptr;
+
+    // Conversation & Cloud Tab Widgets
+    int m_convTabIndex = -1;
+    QLineEdit *m_sophonEndpointEdit = nullptr;
+    QLineEdit *m_sophonModelEdit = nullptr;
+    QLineEdit *m_sonioxEndpointEdit = nullptr;
+    QLineEdit *m_sonioxModelEdit = nullptr;
+    QLineEdit *m_sonioxHintsEdit = nullptr;
+    QLineEdit *m_sonioxVocabEdit = nullptr;
+    QLineEdit *m_openRouterEndpointEdit = nullptr;
+    QLineEdit *m_openRouterModelEdit = nullptr;
+    QCheckBox *m_zdrCheck = nullptr;
+    QCheckBox *m_denyCollectCheck = nullptr;
+    QCheckBox *m_pauseOnLockCheck = nullptr;
+    QSpinBox *m_openRouterMaxTokensSpin = nullptr;
 };

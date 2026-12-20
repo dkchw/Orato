@@ -1,5 +1,8 @@
 #include "SessionManager.h"
 #include "../audio/AudioUtils.h"
+#include "../conversation/SecurityUtils.h"
+#include "../conversation/TrackWriter.h"
+#include "../conversation/TimelineIndex.h"
 #include <QStandardPaths>
 #include <QDateTime>
 #include <QFile>
@@ -47,6 +50,73 @@ QString SessionManager::getTtsDirectory(const QString &sessionId) const {
 
 QString SessionManager::getTakesDirectory(const QString &sessionId) const {
     return sessionDirectory(sessionId) + "/takes";
+}
+
+QString SessionManager::getConversationsRoot(const QString &sessionId) const {
+    return sessionDirectory(sessionId) + "/conversations";
+}
+
+QString SessionManager::getConversationDirectory(const QString &sessionId, const QString &conversationRef) const {
+    QString base = sessionDirectory(sessionId);
+    if (conversationRef.isEmpty() || !OratoV2::SecurityUtils::isSafeRelativePath(base, conversationRef)) {
+        return {};
+    }
+    return base + "/" + conversationRef;
+}
+
+QString SessionManager::getAppLedgerPath() const {
+    QDir sessionsDir(sessionsRootDirectory());
+    sessionsDir.cdUp();
+    return sessionsDir.absolutePath() + "/budget_ledger.json";
+}
+
+bool SessionManager::isConversationTake(const SessionTake &take) const {
+    return take.isConversation || !take.conversationRef.isEmpty();
+}
+
+SessionTake SessionManager::createConversationTake(SessionData &session, const QString &name, const QString &parentTakeId) {
+    QDateTime now = QDateTime::currentDateTimeUtc();
+    if (session.threadId.isEmpty()) {
+        session.threadId = OratoV2::newId("thread");
+        session.threadJournalPath = QStringLiteral("thread/messages.jsonl");
+    }
+    QString takeUuid = OratoV2::newId("take");
+    QString relRef = QStringLiteral("conversations/") + takeUuid;
+    QString takeDir = sessionDirectory(session.id) + "/" + relRef;
+    OratoV2::SecurityUtils::ensurePrivateDir(takeDir);
+    OratoV2::SecurityUtils::ensurePrivateDir(sessionDirectory(session.id) + "/thread");
+
+    SessionTake t;
+    t.id = takeUuid;
+    t.takeUuid = takeUuid;
+    t.parentTakeId = parentTakeId;
+    t.name = name.isEmpty() ? QString("Conversation Take %1").arg(session.takes.size() + 1) : name;
+    t.createdAt = now.toLocalTime();
+    t.durationMs = 0;
+    t.isConversation = true;
+    t.conversationRef = relRef;
+    t.threadId = session.threadId;
+
+    OratoV2::TakeManifest mf;
+    mf.schema = OratoV2::kManifestSchemaVersion;
+    mf.sessionId = session.id;
+    mf.takeId = takeUuid;
+    mf.threadId = session.threadId;
+    mf.parentTakeId = parentTakeId;
+    mf.title = t.name;
+    mf.startUtc = now.toString(Qt::ISODateWithMs);
+    mf.updatedUtc = mf.startUtc;
+    mf.status = QStringLiteral("paused");
+
+    OratoV2::SecurityUtils::writeFileAtomic(
+        takeDir + "/manifest.json",
+        QJsonDocument(mf.toJson()).toJson(QJsonDocument::Indented),
+        true);
+
+    session.takes.append(t);
+    session.currentTakeIndex = session.takes.size() - 1;
+    saveSession(session);
+    return t;
 }
 
 QString SessionManager::getTakeAudioPath(const QString &sessionId, const QString &audioFileName) const {
@@ -162,8 +232,26 @@ bool SessionManager::loadSession(const QString &sessionId, SessionData &outSessi
     }
 
     // Load audio for active take if available, fallback to audio.wav
+    // For V2 Conversation takes, open manifest instead of loading entire WAV into outPcm!
     QString takeAudioPath;
     if (auto *take = outSession.currentTake()) {
+        if (isConversationTake(*take)) {
+            QString convDir = getConversationDirectory(sessionId, take->conversationRef);
+            if (!convDir.isEmpty() && QDir(convDir).exists()) {
+                OratoV2::TakeManifest mf;
+                if (OratoV2::TrackWriter::loadManifest(convDir, mf)) {
+                    outSession.durationMs = mf.durationUs / 1000;
+                    take->durationMs = mf.durationUs / 1000;
+                }
+                OratoV2::TimelineIndex idx;
+                idx.loadFromDirectory(convDir);
+                outSession.segments = idx.toLegacySegments();
+                take->segments = outSession.segments;
+            }
+            outPcm.clear();
+            emit sessionLoaded(sessionId);
+            return true;
+        }
         if (!take->audioFileName.isEmpty()) {
             takeAudioPath = getTakeAudioPath(sessionId, take->audioFileName);
         }
@@ -201,8 +289,9 @@ bool SessionManager::saveSession(SessionData &session, const std::vector<float> 
 
     session.updatedAt = QDateTime::currentDateTime();
 
-    // Save audio if samples provided
-    if (!pcmSamples.empty()) {
+    // Save audio ONLY for legacy non-conversation takes (never rewrite multi-GB conversation audio!)
+    const bool activeIsConversation = session.currentTake() && isConversationTake(*session.currentTake());
+    if (!pcmSamples.empty() && !activeIsConversation) {
         qint64 durMs = static_cast<qint64>((pcmSamples.size() * 1000) / 16000);
         session.durationMs = durMs;
 

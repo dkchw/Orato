@@ -43,6 +43,20 @@ qint64 AudioRecorder::durationMs() const {
     return m_baseDurationMs + m_accumulatedMs;
 }
 
+OratoV2::AudioFormatSpec AudioRecorder::currentFormatSpec() const {
+    OratoV2::AudioFormatSpec spec;
+    spec.sampleRateHz = m_audioFormat.sampleRate() > 0 ? m_audioFormat.sampleRate() : 48000;
+    spec.channels = m_audioFormat.channelCount() > 0 ? m_audioFormat.channelCount() : 1;
+    if (m_audioFormat.sampleFormat() == QAudioFormat::Float) {
+        spec.sampleFormat = QStringLiteral("f32le");
+        spec.bytesPerSample = 4;
+    } else {
+        spec.sampleFormat = QStringLiteral("pcm_s16le");
+        spec.bytesPerSample = 2;
+    }
+    return spec;
+}
+
 bool AudioRecorder::startRecording(const QAudioDevice &device, bool appendMode) {
     if (m_state == State::Recording) {
         return true;
@@ -56,7 +70,7 @@ bool AudioRecorder::startRecording(const QAudioDevice &device, bool appendMode) 
     }
 
     QAudioFormat desiredFormat;
-    desiredFormat.setSampleRate(16000);
+    desiredFormat.setSampleRate(m_conversationMode ? 48000 : 16000);
     desiredFormat.setChannelCount(1);
     desiredFormat.setSampleFormat(QAudioFormat::Int16);
 
@@ -145,6 +159,14 @@ void AudioRecorder::stopRecording(const QString &saveWavPath) {
     emit stateChanged(m_state);
     emit levelChanged(0.0f, 0.0f);
 
+    if (m_conversationMode) {
+        // Conversation mode audio was streamed block-by-block into TrackWriter; skip cumulative WAV rewrite!
+        m_rawPcmBuffer.clear();
+        m_baseDurationMs = m_accumulatedMs;
+        emit recordingFinished(QString(), m_baseDurationMs);
+        return;
+    }
+
     std::vector<float> newlyRecorded = processRawBufferTo16k();
 
     if (m_appendMode && !m_basePcmSamples.empty()) {
@@ -170,7 +192,13 @@ void AudioRecorder::onReadyRead() {
     QByteArray chunk = m_ioDevice->readAll();
     if (chunk.isEmpty()) return;
 
-    m_rawPcmBuffer.append(chunk);
+    if (m_conversationMode) {
+        // Emit raw pre-gain block ONCE — never accumulate into m_rawPcmBuffer!
+        qint64 monoUs = (m_accumulatedMs + m_elapsedTimer.elapsed()) * 1000LL;
+        emit rawBlockCaptured(chunk, currentFormatSpec(), monoUs);
+    } else {
+        m_rawPcmBuffer.append(chunk);
+    }
 
     // Calculate level metrics for VU meter
     if (m_audioFormat.sampleFormat() == QAudioFormat::Int16) {
@@ -202,7 +230,7 @@ void AudioRecorder::onTimerTick() {
     qint64 d = durationMs();
     emit durationChanged(d);
 
-    if (m_state == State::Recording) {
+    if (m_state == State::Recording && !m_conversationMode) {
         std::vector<float> currentChunk = processRawBufferTo16k();
         std::vector<float> liveSamples = m_basePcmSamples;
         liveSamples.insert(liveSamples.end(), currentChunk.begin(), currentChunk.end());

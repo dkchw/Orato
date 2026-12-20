@@ -16,6 +16,13 @@ struct AudioSegment {
     QString text;
     QString ttsAudioPath;
 
+    // Optional v2 conversation cue metadata (omitted in legacy JSON when empty)
+    QString cueId;
+    QString track;
+    QString role;
+    QString timingQuality;
+    int revision = 0;
+
     double durationSec() const {
         return (endMs - startMs) / 1000.0;
     }
@@ -41,6 +48,11 @@ struct AudioSegment {
         obj["endMs"] = endMs;
         obj["text"] = text;
         obj["ttsAudioPath"] = ttsAudioPath;
+        if (!cueId.isEmpty()) obj["cueId"] = cueId;
+        if (!track.isEmpty()) obj["track"] = track;
+        if (!role.isEmpty()) obj["role"] = role;
+        if (!timingQuality.isEmpty()) obj["timingQuality"] = timingQuality;
+        if (revision > 0) obj["revision"] = revision;
         return obj;
     }
 
@@ -51,6 +63,11 @@ struct AudioSegment {
         seg.endMs = obj["endMs"].toInteger();
         seg.text = obj["text"].toString();
         seg.ttsAudioPath = obj["ttsAudioPath"].toString();
+        seg.cueId = obj["cueId"].toString();
+        seg.track = obj["track"].toString();
+        seg.role = obj["role"].toString();
+        seg.timingQuality = obj["timingQuality"].toString();
+        seg.revision = obj["revision"].toInt(0);
         return seg;
     }
 };
@@ -62,6 +79,13 @@ struct SessionTake {
     qint64 durationMs = 0;
     QString audioFileName; // e.g. "take_1.wav"
     QList<AudioSegment> segments;
+
+    // Optional v2 conversation metadata (preserves legacy takes unchanged)
+    bool isConversation = false;
+    QString takeUuid;
+    QString parentTakeId;
+    QString conversationRef; // relative e.g. "conversations/<take-uuid>"
+    QString threadId;
 
     QJsonObject toJson() const {
         QJsonObject obj;
@@ -75,6 +99,13 @@ struct SessionTake {
             segArray.append(seg.toJson());
         }
         obj["segments"] = segArray;
+        if (isConversation || !conversationRef.isEmpty()) {
+            obj["kind"] = QStringLiteral("conversation");
+            if (!takeUuid.isEmpty()) obj["takeUuid"] = takeUuid;
+            if (!parentTakeId.isEmpty()) obj["parentTakeId"] = parentTakeId;
+            if (!conversationRef.isEmpty()) obj["conversationRef"] = conversationRef;
+            if (!threadId.isEmpty()) obj["threadId"] = threadId;
+        }
         return obj;
     }
 
@@ -89,6 +120,11 @@ struct SessionTake {
         for (const auto &val : segArray) {
             take.segments.append(AudioSegment::fromJson(val.toObject()));
         }
+        take.conversationRef = obj["conversationRef"].toString();
+        take.takeUuid = obj["takeUuid"].toString();
+        take.parentTakeId = obj["parentTakeId"].toString();
+        take.threadId = obj["threadId"].toString();
+        take.isConversation = (obj["kind"].toString() == "conversation") || !take.conversationRef.isEmpty();
         return take;
     }
 };
@@ -106,6 +142,10 @@ struct SessionData {
     QList<AudioSegment> segments;
     QList<SessionTake> takes;
     int currentTakeIndex = 0;
+
+    // Optional v2 session-level thread reference
+    QString threadId;
+    QString threadJournalPath; // relative e.g. "thread/messages.jsonl"
 
     SessionTake* currentTake() {
         if (currentTakeIndex >= 0 && currentTakeIndex < takes.size()) {
@@ -170,6 +210,9 @@ struct SessionData {
         }
         obj["takes"] = takesArray;
 
+        if (!threadId.isEmpty()) obj["threadId"] = threadId;
+        if (!threadJournalPath.isEmpty()) obj["threadJournalPath"] = threadJournalPath;
+
         return obj;
     }
 
@@ -185,6 +228,8 @@ struct SessionData {
         data.whisperModel = obj["whisperModel"].toString();
         data.language = obj["language"].toString("de");
         data.currentTakeIndex = obj["currentTakeIndex"].toInt(0);
+        data.threadId = obj["threadId"].toString();
+        data.threadJournalPath = obj["threadJournalPath"].toString();
 
         QJsonArray segArray = obj["segments"].toArray();
         for (const auto &val : segArray) {

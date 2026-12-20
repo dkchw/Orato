@@ -22,6 +22,13 @@
 #include "widgets/WaveformWidget.h"
 #include "widgets/SentenceListView.h"
 #include "widgets/MarkdownNoteEditor.h"
+#include "conversation/BudgetController.h"
+#include "conversation/ResourceMonitor.h"
+#include "conversation/ConversationController.h"
+#include "conversation/SophonClient.h"
+#include "conversation/SonioxClient.h"
+#include "conversation/OpenRouterClient.h"
+#include "widgets/ConversationWorkspaceWidget.h"
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -30,7 +37,8 @@ public:
     enum class WorkspaceLayout {
         StackedSplit, // Note on top, Transcript under it
         SideSplit,    // Note on left, Transcript on right
-        Tabbed        // Classic tabs
+        Tabbed,       // Classic tabs
+        Conversation  // V2 Conversation mode (Chat, Audio, Split)
     };
 
     explicit MainWindow(QWidget *parent = nullptr);
@@ -108,9 +116,18 @@ private slots:
     void onNewTakeClicked();
     void onDeleteTakeClicked();
 
+    // V2 Conversation mode
+    void onOpenConversationMode();
+    void onNewConversationTake();
+    void onLoadOfflineDemo();
+    void onExportConversation();
+    void onImportConversationArchive();
+    void onContinueInNewConversationTake(const QString &feedbackId = QString(), const QString &cueId = QString());
+
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
 
 private:
     void setupUi();
@@ -119,6 +136,9 @@ private:
     void setupSidebar(QWidget *container);
     void setupTtsStudioTab(QWidget *container);
     void setupModelManagerTab(QWidget *container);
+    void setupConversationSubsystem();
+    void openActiveConversationTake();
+    bool isTextInputFocused() const;
 
     QString formatTime(qint64 ms) const;
     void loadCurrentSessionData();
@@ -131,6 +151,18 @@ private:
     ModelManager *m_modelManager = nullptr;
     PocketTTSEngine *m_tts = nullptr;
     SessionManager *m_sessionManager = nullptr;
+
+    // V2 Conversation subsystem
+    OratoV2::BudgetController *m_budgetController = nullptr;
+    OratoV2::ResourceMonitor *m_resourceMonitor = nullptr;
+    OratoV2::ConversationController *m_convController = nullptr;
+    OratoV2::SophonClient *m_sophonClient = nullptr;
+    OratoV2::SonioxClient *m_sonioxClient = nullptr;
+    OratoV2::OpenRouterClient *m_openRouterClient = nullptr;
+    OratoV2::ConversationWorkspaceWidget *m_convWorkspace = nullptr;
+    QWidget *m_legacyWaveformContainer = nullptr;
+    QPushButton *m_conversationModeBtn = nullptr;
+    QString m_pendingConvTtsFeedbackId;
 
     SessionData m_currentSession;
     std::vector<float> m_currentAudioPcm;

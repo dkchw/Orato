@@ -17,6 +17,18 @@ find_package(Qt6 REQUIRED COMPONENTS
     Svg
 )
 
+# Optional Qt6::WebSockets for cloud realtime adapters (Sophon & Soniox)
+find_package(Qt6 QUIET COMPONENTS WebSockets)
+option(ORATO_ENABLE_CLOUD "Enable optional WebSocket cloud providers (Sophon, Soniox)" ${Qt6WebSockets_FOUND})
+option(ORATO_BUILD_TESTS "Build Orato v2 automated tests (Qt6::Test)" ON)
+
+if(ORATO_ENABLE_CLOUD)
+    find_package(Qt6 REQUIRED COMPONENTS WebSockets)
+    message(STATUS "Orato cloud WebSocket adapters: ENABLED")
+else()
+    message(STATUS "Orato cloud WebSocket adapters: DISABLED (offline/local-only build)")
+endif()
+
 # -----------------------------------------------------------------------------
 # Whisper.cpp integration
 # -----------------------------------------------------------------------------
@@ -39,15 +51,71 @@ else()
 endif()
 
 # -----------------------------------------------------------------------------
-# Application Sources
+# Orato v2 Core Static Library (shared identically by app and test suite!)
 # -----------------------------------------------------------------------------
-set(SOURCES
-    src/main.cpp
-    src/MainWindow.h
-    src/MainWindow.cpp
+set(V2_CORE_SOURCES
     src/models/SessionData.h
     src/audio/AudioUtils.h
     src/audio/AudioUtils.cpp
+    src/session/SessionManager.h
+    src/session/SessionManager.cpp
+    src/conversation/ConversationTypes.h
+    src/conversation/ConversationTypes.cpp
+    src/conversation/SecurityUtils.h
+    src/conversation/SecurityUtils.cpp
+    src/conversation/TrackWriter.h
+    src/conversation/TrackWriter.cpp
+    src/conversation/AudioFanout.h
+    src/conversation/AudioFanout.cpp
+    src/conversation/TimelineIndex.h
+    src/conversation/TimelineIndex.cpp
+    src/conversation/PlayoutTracker.h
+    src/conversation/PlayoutTracker.cpp
+    src/conversation/BudgetController.h
+    src/conversation/BudgetController.cpp
+    src/conversation/ResourceMonitor.h
+    src/conversation/ResourceMonitor.cpp
+    src/conversation/ConversationPlayer.h
+    src/conversation/ConversationPlayer.cpp
+    src/conversation/SessionExporter.h
+    src/conversation/SessionExporter.cpp
+    src/conversation/ConversationController.h
+    src/conversation/ConversationController.cpp
+    src/conversation/SophonClient.h
+    src/conversation/SophonClient.cpp
+    src/conversation/SonioxClient.h
+    src/conversation/SonioxClient.cpp
+    src/conversation/OpenRouterClient.h
+    src/conversation/OpenRouterClient.cpp
+)
+
+add_library(orato_v2_core STATIC ${V2_CORE_SOURCES})
+
+target_include_directories(orato_v2_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(orato_v2_core PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Multimedia
+    Qt6::Network
+)
+
+if(ORATO_ENABLE_CLOUD)
+    target_compile_definitions(orato_v2_core PUBLIC ORATO_HAS_CLOUD=1)
+    target_link_libraries(orato_v2_core PUBLIC Qt6::WebSockets)
+else()
+    target_compile_definitions(orato_v2_core PUBLIC ORATO_HAS_CLOUD=0)
+endif()
+
+# -----------------------------------------------------------------------------
+# Application Sources
+# -----------------------------------------------------------------------------
+set(APP_SOURCES
+    src/main.cpp
+    src/MainWindow.h
+    src/MainWindow.cpp
     src/audio/AudioRecorder.h
     src/audio/AudioRecorder.cpp
     src/audio/AudioPlayer.h
@@ -58,8 +126,6 @@ set(SOURCES
     src/whisper/ModelManager.cpp
     src/tts/PocketTTSEngine.h
     src/tts/PocketTTSEngine.cpp
-    src/session/SessionManager.h
-    src/session/SessionManager.cpp
     src/widgets/AudioLevelMeter.h
     src/widgets/AudioLevelMeter.cpp
     src/widgets/WaveformWidget.h
@@ -76,10 +142,20 @@ set(SOURCES
     src/widgets/SessionItemDelegate.cpp
     src/widgets/FlowLayout.h
     src/widgets/FlowLayout.cpp
+    src/widgets/SessionControlBar.h
+    src/widgets/SessionControlBar.cpp
+    src/widgets/DualWaveformWidget.h
+    src/widgets/DualWaveformWidget.cpp
+    src/widgets/ChatView.h
+    src/widgets/ChatView.cpp
+    src/widgets/ConversationDialogs.h
+    src/widgets/ConversationDialogs.cpp
+    src/widgets/ConversationWorkspaceWidget.h
+    src/widgets/ConversationWorkspaceWidget.cpp
     resources/resources.qrc
 )
 
-add_executable(orato ${SOURCES})
+add_executable(orato ${APP_SOURCES})
 
 target_include_directories(orato PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -88,12 +164,9 @@ target_include_directories(orato PRIVATE
 )
 
 target_link_libraries(orato PRIVATE
+    orato_v2_core
     whisper
-    Qt6::Core
-    Qt6::Gui
     Qt6::Widgets
-    Qt6::Multimedia
-    Qt6::Network
     Qt6::Svg
 )
 
@@ -103,3 +176,40 @@ install(FILES resources/icons/orato.png DESTINATION share/pixmaps)
 foreach(SIZE 16 32 48 64 128 256 512)
     install(FILES resources/icons/orato-${SIZE}.png DESTINATION share/icons/hicolor/${SIZE}x${SIZE}/apps RENAME orato.png)
 endforeach()
+
+# -----------------------------------------------------------------------------
+# Automated Tests (Qt6::Test)
+# -----------------------------------------------------------------------------
+if(ORATO_BUILD_TESTS)
+    find_package(Qt6 QUIET COMPONENTS Test)
+    if(Qt6Test_FOUND)
+        enable_testing()
+        add_executable(test_orato_v2
+            tests/test_orato_v2.cpp
+            src/widgets/FlowLayout.h
+            src/widgets/FlowLayout.cpp
+            src/widgets/ChatView.h
+            src/widgets/ChatView.cpp
+            src/widgets/DualWaveformWidget.h
+            src/widgets/DualWaveformWidget.cpp
+            src/widgets/SessionControlBar.h
+            src/widgets/SessionControlBar.cpp
+            src/widgets/ConversationDialogs.h
+            src/widgets/ConversationDialogs.cpp
+            src/widgets/ConversationWorkspaceWidget.h
+            src/widgets/ConversationWorkspaceWidget.cpp
+        )
+        target_link_libraries(test_orato_v2 PRIVATE
+            orato_v2_core
+            Qt6::Widgets
+            Qt6::Test
+        )
+        if(ORATO_ENABLE_CLOUD)
+            target_link_libraries(test_orato_v2 PRIVATE Qt6::WebSockets)
+        endif()
+        add_test(NAME orato_v2_suite COMMAND test_orato_v2)
+        set_tests_properties(orato_v2_suite PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    else()
+        message(STATUS "Qt6::Test not found; skipping automated tests.")
+    endif()
+endif()

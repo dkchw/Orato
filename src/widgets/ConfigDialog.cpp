@@ -1,4 +1,6 @@
 #include "ConfigDialog.h"
+#include "../conversation/SecurityUtils.h"
+#include "../conversation/SophonClient.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -12,12 +14,14 @@ ConfigDialog::ConfigDialog(WhisperEngine *whisper,
                            PocketTTSEngine *tts,
                            AudioPlayer *player,
                            bool sidebarOnRight,
-                           QWidget *parent)
+                           QWidget *parent,
+                           OratoV2::ConversationController *convController)
     : QDialog(parent)
     , m_whisper(whisper)
     , m_modelManager(modelManager)
     , m_tts(tts)
     , m_player(player)
+    , m_convController(convController)
     , m_sidebarOnRight(sidebarOnRight) {
     setWindowTitle(tr("Orato — Whisper & Pocket TTS Configuration"));
     resize(640, 520);
@@ -43,6 +47,9 @@ void ConfigDialog::setupUi() {
     setupWhisperTab();
     setupTtsTab();
     setupWorkspaceTab();
+    if (m_convController) {
+        setupConversationTab();
+    }
     mainLayout->addWidget(m_tabWidget, 1);
 
     // Bottom action row
@@ -235,6 +242,69 @@ void ConfigDialog::setupWorkspaceTab() {
     m_tabWidget->addTab(tab, QIcon(":/icons/dock.svg"), tr("Workspace & Docking"));
 }
 
+void ConfigDialog::openConversationTab() {
+    if (m_convTabIndex >= 0 && m_tabWidget) {
+        m_tabWidget->setCurrentIndex(m_convTabIndex);
+    }
+}
+
+void ConfigDialog::setupConversationTab() {
+    auto *tab = new QWidget(this);
+    auto *layout = new QVBoxLayout(tab);
+    layout->setSpacing(10);
+
+    QString buildStatus = OratoV2::SophonClient::isCompiledIn()
+        ? tr("<span style='color:#34d399; font-weight:bold;'>WebSocket cloud adapters compiled in (ORATO_ENABLE_CLOUD=ON)</span>")
+        : tr("<span style='color:#fbbf24; font-weight:bold;'>WebSocket cloud adapters disabled at build time (offline local-only + HTTPS OpenRouter)</span>");
+    auto *stLabel = new QLabel(buildStatus, tab);
+    stLabel->setWordWrap(true);
+    layout->addWidget(stLabel);
+
+    auto *keyBox = new QGroupBox(tr("Runtime Credentials (Env / Desktop Keyring — NEVER saved in session files)"), tab);
+    auto *kLay = new QFormLayout(keyBox);
+    kLay->addRow(tr("Sophon:"), new QLabel(OratoV2::SecretStore::keySourceDescription(OratoV2::SecretStore::Provider::Sophon), keyBox));
+    kLay->addRow(tr("Soniox:"), new QLabel(OratoV2::SecretStore::keySourceDescription(OratoV2::SecretStore::Provider::Soniox), keyBox));
+    kLay->addRow(tr("OpenRouter:"), new QLabel(OratoV2::SecretStore::keySourceDescription(OratoV2::SecretStore::Provider::OpenRouter), keyBox));
+    layout->addWidget(keyBox);
+
+    auto cfg = m_convController ? m_convController->settings() : OratoV2::ConversationSettings{};
+    auto *form = new QFormLayout();
+    m_sophonEndpointEdit = new QLineEdit(cfg.sophonEndpoint, tab);
+    m_sophonModelEdit = new QLineEdit(cfg.sophonModel, tab);
+    m_sonioxEndpointEdit = new QLineEdit(cfg.sonioxEndpoint, tab);
+    m_sonioxModelEdit = new QLineEdit(cfg.sonioxModel, tab);
+    m_sonioxHintsEdit = new QLineEdit(cfg.sonioxLanguageHints.join(", "), tab);
+    m_sonioxVocabEdit = new QLineEdit(cfg.sonioxVocabulary.join(", "), tab);
+    m_openRouterEndpointEdit = new QLineEdit(cfg.openRouterEndpoint, tab);
+    m_openRouterModelEdit = new QLineEdit(cfg.openRouterModel, tab);
+    m_openRouterMaxTokensSpin = new QSpinBox(tab);
+    m_openRouterMaxTokensSpin->setRange(64, 4096);
+    m_openRouterMaxTokensSpin->setValue(cfg.openRouterMaxOutputTokens);
+    m_zdrCheck = new QCheckBox(tr("Require Zero Data Retention (ZDR) on OpenRouter (fail closed)"), tab);
+    m_zdrCheck->setChecked(cfg.openRouterRequireZdr);
+    m_denyCollectCheck = new QCheckBox(tr("Deny data collection on OpenRouter (fail closed)"), tab);
+    m_denyCollectCheck->setChecked(cfg.openRouterDenyDataCollection);
+    m_pauseOnLockCheck = new QCheckBox(tr("Pause all automatically on lock, suspend, or exit"), tab);
+    m_pauseOnLockCheck->setChecked(cfg.pauseOnLockOrSuspend);
+
+    form->addRow(tr("Sophon Endpoint:"), m_sophonEndpointEdit);
+    form->addRow(tr("Sophon Model:"), m_sophonModelEdit);
+    form->addRow(tr("Soniox Endpoint:"), m_sonioxEndpointEdit);
+    form->addRow(tr("Soniox Model:"), m_sonioxModelEdit);
+    form->addRow(tr("Language Hints:"), m_sonioxHintsEdit);
+    form->addRow(tr("Vocabulary:"), m_sonioxVocabEdit);
+    form->addRow(tr("OpenRouter Endpoint:"), m_openRouterEndpointEdit);
+    form->addRow(tr("OpenRouter Model:"), m_openRouterModelEdit);
+    form->addRow(tr("Max Output Tokens:"), m_openRouterMaxTokensSpin);
+    form->addRow(m_zdrCheck);
+    form->addRow(m_denyCollectCheck);
+    form->addRow(m_pauseOnLockCheck);
+    layout->addLayout(form);
+    layout->addStretch();
+
+    m_convTabIndex = m_tabWidget->addTab(tab, QIcon(":/icons/settings.svg"), tr("Conversation & Cloud"));
+}
+
 void ConfigDialog::onTestVoiceClicked() {
     QString text = m_ttsTestInput->text().trimmed();
     if (text.isEmpty()) return;
@@ -279,6 +349,26 @@ void ConfigDialog::onApplyClicked() {
     if (newOnRight != m_sidebarOnRight) {
         m_sidebarOnRight = newOnRight;
         emit sidebarDockSideChanged(m_sidebarOnRight);
+    }
+
+    // Apply Conversation & Cloud settings (no secrets stored!)
+    if (m_convController && m_sophonEndpointEdit) {
+        auto cfg = m_convController->settings();
+        cfg.sophonEndpoint = m_sophonEndpointEdit->text().trimmed();
+        cfg.sophonModel = m_sophonModelEdit->text().trimmed();
+        cfg.sonioxEndpoint = m_sonioxEndpointEdit->text().trimmed();
+        cfg.sonioxModel = m_sonioxModelEdit->text().trimmed();
+        cfg.sonioxLanguageHints.clear();
+        for (const auto &h : m_sonioxHintsEdit->text().split(',', Qt::SkipEmptyParts)) cfg.sonioxLanguageHints.append(h.trimmed());
+        cfg.sonioxVocabulary.clear();
+        for (const auto &v : m_sonioxVocabEdit->text().split(',', Qt::SkipEmptyParts)) cfg.sonioxVocabulary.append(v.trimmed());
+        cfg.openRouterEndpoint = m_openRouterEndpointEdit->text().trimmed();
+        cfg.openRouterModel = m_openRouterModelEdit->text().trimmed();
+        cfg.openRouterMaxOutputTokens = m_openRouterMaxTokensSpin->value();
+        cfg.openRouterRequireZdr = m_zdrCheck->isChecked();
+        cfg.openRouterDenyDataCollection = m_denyCollectCheck->isChecked();
+        cfg.pauseOnLockOrSuspend = m_pauseOnLockCheck->isChecked();
+        m_convController->setSettings(cfg);
     }
 
     accept();

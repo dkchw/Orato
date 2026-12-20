@@ -28,6 +28,11 @@ public:
     QString getTtsDirectory(const QString &sessionId) const;
     QString getTakesDirectory(const QString &sessionId) const;
     QString getTakeAudioPath(const QString &sessionId, const QString &audioFileName) const;
+    QString getConversationDirectory(const QString &sessionId, const QString &conversationRef) const;
+    QString getConversationsRoot(const QString &sessionId) const;
+    QString getAppLedgerPath() const;
+    bool isConversationTake(const SessionTake &take) const;
+    SessionTake createConversationTake(SessionData &session, const QString &name = QString(), const QString &parentTakeId = QString());
 
 signals:
     void sessionsListChanged();

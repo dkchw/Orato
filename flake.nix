@@ -18,7 +18,7 @@
             src = ./.;
             filter = path: type:
               let base = baseNameOf path; in
-              !(base == "build" || base == ".venv" || base == ".cache" || base == "result");
+              !(base == "build" || base == ".venv" || base == ".cache" || base == "result" || base == "Orato-v2-Handoff");
           };
 
           nativeBuildInputs = [
@@ -31,14 +31,27 @@
             pkgs.qt6.qtbase
             pkgs.qt6.qtmultimedia
             pkgs.qt6.qtsvg
+            pkgs.qt6.qtwebsockets
             pkgs.alsa-lib
             pkgs.libpulseaudio
+            pkgs.zlib
           ];
 
           cmakeFlags = [
             "-DWHISPER_BUILD_TESTS=OFF"
             "-DWHISPER_BUILD_EXAMPLES=OFF"
+            "-DORATO_ENABLE_CLOUD=ON"
+            "-DORATO_BUILD_TESTS=ON"
           ];
+
+          doCheck = true;
+          checkPhase = ''
+            export QT_QPA_PLATFORM=offscreen
+            export HOME=$(mktemp -d)
+            export XDG_DATA_HOME="$HOME/.local/share"
+            export XDG_CONFIG_HOME="$HOME/.config"
+            ctest --output-on-failure
+          '';
 
           enableParallelBuilding = true;
 
@@ -71,9 +84,12 @@
             pkgs.qt6.qtbase
             pkgs.qt6.qtmultimedia
             pkgs.qt6.qtsvg
+            pkgs.qt6.qtwebsockets
             pkgs.alsa-lib
             pkgs.libpulseaudio
             pkgs.pipewire
+            pkgs.zlib
+            pkgs.libsecret
             pkgs.uv
             pkgs.python3
             pkgs.ffmpeg
