@@ -44,6 +44,9 @@ qint64 AudioRecorder::durationMs() const {
 }
 
 OratoV2::AudioFormatSpec AudioRecorder::currentFormatSpec() const {
+    if (m_usingOverride && m_overrideFmt.isValid()) {
+        return m_overrideFmt;
+    }
     OratoV2::AudioFormatSpec spec;
     spec.sampleRateHz = m_audioFormat.sampleRate() > 0 ? m_audioFormat.sampleRate() : 48000;
     spec.channels = m_audioFormat.channelCount() > 0 ? m_audioFormat.channelCount() : 1;
@@ -57,12 +60,67 @@ OratoV2::AudioFormatSpec AudioRecorder::currentFormatSpec() const {
     return spec;
 }
 
-bool AudioRecorder::startRecording(const QAudioDevice &device, bool appendMode) {
+void AudioRecorder::setCaptureBackendOverride(StartOverrideFn startFn, StopOverrideFn stopFn) {
+    m_startOverride = std::move(startFn);
+    m_stopOverride = std::move(stopFn);
+}
+
+void AudioRecorder::injectRawBlockForTest(const QByteArray &pcmBytes, const OratoV2::AudioFormatSpec &format, qint64 monoUs) {
+    if (m_state != State::Recording) return;
+    handleIncomingPcmBlock(pcmBytes, format, monoUs >= 0 ? monoUs : durationMs() * 1000LL);
+}
+
+bool AudioRecorder::startRecording(const QAudioDevice &device,
+                                   bool appendMode,
+                                   CaptureMode mode,
+                                   const QString &takeId,
+                                   int audioRevision) {
     if (m_state == State::Recording) {
         return true;
     }
 
+    // Preserve legacy setConversationMode(true) callers if mode was defaulted
+    if (m_conversationMode && mode == CaptureMode::LegacyRecord) {
+        mode = CaptureMode::Conversation;
+    }
+    m_captureMode = mode;
+    m_conversationMode = (mode == CaptureMode::Conversation);
+    m_captureTakeId = takeId;
+    m_captureAudioRevision = audioRevision;
     m_appendMode = appendMode;
+    m_usingOverride = false;
+
+    m_rawPcmBuffer.clear();
+    m_accumulatedMs = 0;
+
+    if (!appendMode) {
+        m_recordedPcm16k.clear();
+        m_basePcmSamples.clear();
+        m_baseDurationMs = 0;
+    } else {
+        m_basePcmSamples = m_recordedPcm16k;
+        m_baseDurationMs = static_cast<qint64>((m_basePcmSamples.size() * 1000) / 16000);
+    }
+
+    if (m_startOverride) {
+        OratoV2::AudioFormatSpec fmt;
+        QString err;
+        if (!m_startOverride(device, fmt, &err)) {
+            emit errorOccurred(err.isEmpty() ? tr("Failed to start audio input device.") : err);
+            return false;
+        }
+        m_usingOverride = true;
+        m_overrideFmt = fmt.isValid() ? fmt : OratoV2::AudioFormatSpec{m_conversationMode ? 48000 : 16000, 1, QStringLiteral("pcm_s16le"), 2};
+        m_audioFormat.setSampleRate(m_overrideFmt.sampleRateHz);
+        m_audioFormat.setChannelCount(m_overrideFmt.channels);
+        m_audioFormat.setSampleFormat(m_overrideFmt.bytesPerSample == 4 ? QAudioFormat::Float : QAudioFormat::Int16);
+        m_state = State::Recording;
+        m_elapsedTimer.start();
+        m_timer.start();
+        emit stateChanged(m_state);
+        return true;
+    }
+
     m_currentDevice = device.isNull() ? defaultDevice() : device;
     if (m_currentDevice.isNull()) {
         emit errorOccurred(tr("No audio input device found."));
@@ -86,25 +144,14 @@ bool AudioRecorder::startRecording(const QAudioDevice &device, bool appendMode) 
         m_audioSource = nullptr;
     }
 
-    m_rawPcmBuffer.clear();
-    m_accumulatedMs = 0;
-
-    if (!appendMode) {
-        m_recordedPcm16k.clear();
-        m_basePcmSamples.clear();
-        m_baseDurationMs = 0;
-    } else {
-        m_basePcmSamples = m_recordedPcm16k;
-        m_baseDurationMs = static_cast<qint64>((m_basePcmSamples.size() * 1000) / 16000);
-    }
-
     m_audioSource = new QAudioSource(m_currentDevice, m_audioFormat, this);
     m_ioDevice = m_audioSource->start();
 
-    if (!m_ioDevice) {
+    if (!m_ioDevice || m_audioSource->error() != QAudio::NoError) {
         emit errorOccurred(tr("Failed to start audio recording source."));
         delete m_audioSource;
         m_audioSource = nullptr;
+        m_ioDevice = nullptr;
         return false;
     }
 
@@ -148,6 +195,11 @@ void AudioRecorder::stopRecording(const QString &saveWavPath) {
         m_accumulatedMs += m_elapsedTimer.elapsed();
     }
 
+    if (m_usingOverride) {
+        if (m_stopOverride) m_stopOverride();
+        m_usingOverride = false;
+    }
+
     if (m_audioSource) {
         m_audioSource->stop();
         delete m_audioSource;
@@ -155,15 +207,20 @@ void AudioRecorder::stopRecording(const QString &saveWavPath) {
         m_ioDevice = nullptr;
     }
 
+    const CaptureMode mode = m_captureMode;
+    const QString takeId = m_captureTakeId;
+    const int audioRev = m_captureAudioRevision;
+
     m_state = State::Stopped;
     emit stateChanged(m_state);
     emit levelChanged(0.0f, 0.0f);
 
-    if (m_conversationMode) {
-        // Conversation mode audio was streamed block-by-block into TrackWriter; skip cumulative WAV rewrite!
+    if (mode == CaptureMode::Conversation) {
+        // Conversation mode audio was streamed block-by-block into TrackWriter;
+        // NEVER emit legacy recordingFinished with an empty path!
         m_rawPcmBuffer.clear();
         m_baseDurationMs = m_accumulatedMs;
-        emit recordingFinished(QString(), m_baseDurationMs);
+        emit conversationRecordingFinished(takeId, m_baseDurationMs);
         return;
     }
 
@@ -183,6 +240,7 @@ void AudioRecorder::stopRecording(const QString &saveWavPath) {
         AudioUtils::writeWavFile(saveWavPath, m_recordedPcm16k, 16000, 1);
     }
 
+    emit legacyRecordingFinished(takeId, audioRev, saveWavPath, m_baseDurationMs);
     emit recordingFinished(saveWavPath, m_baseDurationMs);
 }
 
@@ -192,38 +250,43 @@ void AudioRecorder::onReadyRead() {
     QByteArray chunk = m_ioDevice->readAll();
     if (chunk.isEmpty()) return;
 
-    if (m_conversationMode) {
-        // Emit raw pre-gain block ONCE — never accumulate into m_rawPcmBuffer!
-        qint64 monoUs = (m_accumulatedMs + m_elapsedTimer.elapsed()) * 1000LL;
-        emit rawBlockCaptured(chunk, currentFormatSpec(), monoUs);
-    } else {
-        m_rawPcmBuffer.append(chunk);
-    }
+    qint64 monoUs = (m_baseDurationMs + m_accumulatedMs + m_elapsedTimer.elapsed()) * 1000LL;
+    handleIncomingPcmBlock(chunk, currentFormatSpec(), monoUs);
+}
 
-    // Calculate level metrics for VU meter
-    if (m_audioFormat.sampleFormat() == QAudioFormat::Int16) {
-        const int16_t *samples = reinterpret_cast<const int16_t*>(chunk.constData());
-        size_t count = chunk.size() / sizeof(int16_t);
-        float peak = 0.0f, rms = 0.0f;
-        AudioUtils::calculateLevels(samples, count, peak, rms);
-        peak = std::min(1.0f, peak * m_inputGain);
-        rms = std::min(1.0f, rms * m_inputGain);
-        emit levelChanged(peak, rms);
-    } else if (m_audioFormat.sampleFormat() == QAudioFormat::Float) {
+void AudioRecorder::handleIncomingPcmBlock(const QByteArray &chunk, const OratoV2::AudioFormatSpec &spec, qint64 monoUs) {
+    if (chunk.isEmpty() || !spec.isValid()) return;
+
+    // Calculate level metrics for VU meter & real speech-activity detection (ignores silence!)
+    float rawPeak = 0.0f;
+    float rawRms = 0.0f;
+    if (spec.sampleFormat == "f32le" || spec.bytesPerSample == 4) {
         const float *samples = reinterpret_cast<const float*>(chunk.constData());
         size_t count = chunk.size() / sizeof(float);
-        float peak = 0.0f;
         double sumSq = 0.0;
         for (size_t i = 0; i < count; ++i) {
             float a = std::abs(samples[i]);
-            if (a > peak) peak = a;
+            if (a > rawPeak) rawPeak = a;
             sumSq += a * a;
         }
-        float rms = static_cast<float>(std::sqrt(sumSq / std::max<size_t>(count, 1)));
-        peak = std::min(1.0f, peak * m_inputGain);
-        rms = std::min(1.0f, rms * m_inputGain);
-        emit levelChanged(peak, rms);
+        rawRms = static_cast<float>(std::sqrt(sumSq / std::max<size_t>(count, 1)));
+    } else {
+        const int16_t *samples = reinterpret_cast<const int16_t*>(chunk.constData());
+        size_t count = chunk.size() / sizeof(int16_t);
+        AudioUtils::calculateLevels(samples, count, rawPeak, rawRms);
     }
+    const bool hasSignal = (rawRms > 0.004f || rawPeak > 0.02f);
+
+    // Emit EACH new raw pre-gain block ONCE in BOTH Record & Conversation modes (Phase 4)!
+    emit rawBlockCaptured(chunk, spec, monoUs, hasSignal);
+
+    if (!m_conversationMode) {
+        m_rawPcmBuffer.append(chunk);
+    }
+
+    float peak = std::min(1.0f, rawPeak * m_inputGain);
+    float rms = std::min(1.0f, rawRms * m_inputGain);
+    emit levelChanged(peak, rms);
 }
 
 void AudioRecorder::onTimerTick() {

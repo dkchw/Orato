@@ -23,6 +23,8 @@ signals:
     void resumeRequested();
     void resourcesRequested();
     void continueInNewTakeRequested();
+    void retryVoiceRequested();
+    void voiceDetailsRequested();
 
 private:
     ConversationController *m_controller = nullptr;
@@ -36,12 +38,13 @@ private:
     QPushButton *m_muteMicBtn = nullptr;
     QPushButton *m_voiceOffBtn = nullptr;
     QPushButton *m_captionsOffBtn = nullptr;
-    QPushButton *m_captionsHideBtn = nullptr;
     QPushButton *m_stopCloudBtn = nullptr;
     QPushButton *m_endSaveBtn = nullptr;
     QPushButton *m_pauseAllBtn = nullptr;
     QPushButton *m_resumeBtn = nullptr;
     QPushButton *m_continueBtn = nullptr;
+    QPushButton *m_retryVoiceBtn = nullptr;
+    QPushButton *m_voiceDetailsBtn = nullptr;
 
     QLabel *m_warningBanner = nullptr;
 };

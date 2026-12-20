@@ -25,6 +25,13 @@ public:
 
 public slots:
     void preload();
+    void processAudioJob(const std::vector<float> &pcmSamples,
+                         const QString &modelPath,
+                         const QString &language,
+                         bool translate,
+                         int threads,
+                         const QString &takeId,
+                         int audioRevision);
     void processAudio(const std::vector<float> &pcmSamples);
     void cancel();
 
@@ -33,7 +40,9 @@ signals:
     void progress(int percent);
     void segmentReady(const AudioSegment &segment);
     void finished(const QList<AudioSegment> &segments);
+    void finishedForTake(const QString &takeId, int audioRevision, const QList<AudioSegment> &segments);
     void error(const QString &message);
+    void errorForTake(const QString &takeId, int audioRevision, const QString &message);
 
 private:
     bool loadModelIfNeeded();
@@ -71,7 +80,9 @@ public:
 
 public slots:
     void preloadModel(const QString &modelPath = QString());
-    void transcribe(const std::vector<float> &pcmSamples);
+    void transcribe(const std::vector<float> &pcmSamples,
+                    const QString &takeId = QString(),
+                    int audioRevision = 0);
     void cancel();
 
 signals:
@@ -79,7 +90,9 @@ signals:
     void progress(int percent);
     void segmentDiscovered(const AudioSegment &segment);
     void transcriptionCompleted(const QList<AudioSegment> &segments);
+    void transcriptionCompletedForTake(const QString &takeId, int audioRevision, const QList<AudioSegment> &segments);
     void transcriptionFailed(const QString &errorMessage);
+    void transcriptionFailedForTake(const QString &takeId, int audioRevision, const QString &errorMessage);
 
 private:
     QThread m_workerThread;

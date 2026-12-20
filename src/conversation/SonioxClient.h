@@ -55,8 +55,13 @@ public:
                         const QString &runtimeApiKey,
                         bool attemptReconnectFromPrevious = false);
 
-    // Graceful finish (empty text frame, bounded wait)
+    // Set explicit take-clock origin (e.g. 30s on Append in Record mode)
+    void setEpochStartTakeUs(qint64 startUs) { m_epochStartTakeUs = std::max<qint64>(0, startUs); m_explicitEpochOrigin = true; }
+    qint64 epochStartTakeUs() const { return m_epochStartTakeUs; }
+
+    // Graceful finish: flushes queued audio blocks first (never called on privacy stop!), then sends empty TEXT frame
     void finishGracefully();
+    QString lastError() const { return m_lastError; }
 
     // Immediate abort (manual Stop / Pause all / budget cutoff)
     void disconnectImmediately(const QString &reason = QStringLiteral("user_stop"));
@@ -115,8 +120,11 @@ private:
     QString m_reconnectUrlInMemory;
 
     qint64 m_lastSeq = 0;
+    qint64 m_highestFinalizedSeq = 0;
     qint64 m_clientRequestSeq = 0;
     qint64 m_epochStartTakeUs = 0;
+    bool m_explicitEpochOrigin = false;
+    QString m_lastError;
     qint64 m_currentCueStartUs = -1;
     qint64 m_currentCueEndUs = -1;
     QString m_currentCueId;

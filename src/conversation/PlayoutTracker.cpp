@@ -75,6 +75,46 @@ void PlayoutTracker::markPlaybackStarted(const QString &responseId, qint64 start
     }
 }
 
+void PlayoutTracker::commitProgress(const QString &responseId,
+                                    qint64 sinkFramesConsumedAtNativeRate,
+                                    qint64 renderedStartUs) {
+    QByteArray toRender;
+    AudioFormatSpec fmt;
+    QString epochId;
+    qint64 startFrame = 0;
+    qint64 writeStartUs = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_responses.find(responseId);
+        if (it == m_responses.end() || it->finalized || it->fenced) return;
+        ResponseBuffer &rb = it.value();
+        fmt = rb.format;
+        epochId = rb.epochId;
+        if (rb.playStartUs < 0 && renderedStartUs >= 0) rb.playStartUs = renderedStartUs;
+        writeStartUs = (rb.playStartUs >= 0) ? rb.playStartUs : std::max<qint64>(0, renderedStartUs);
+
+        qint64 clamped = std::clamp<qint64>(sinkFramesConsumedAtNativeRate, 0, rb.receivedFrames);
+        if (clamped > rb.renderedFrames) {
+            qint64 deltaFrames = clamped - rb.renderedFrames;
+            qint64 byteStart = rb.renderedFrames * fmt.frameBytes();
+            qint64 byteLen = deltaFrames * fmt.frameBytes();
+            if (byteStart + byteLen <= rb.receivedPcm.size()) {
+                QByteArray rawSlice = rb.receivedPcm.mid(static_cast<int>(byteStart), static_cast<int>(byteLen));
+                toRender = applyGain(rawSlice, fmt, m_gain);
+                rb.renderedPcm.append(toRender);
+                rb.renderedFrames = clamped;
+                startFrame = m_renderedTimelineFrameCursor;
+                m_renderedTimelineFrameCursor += deltaFrames;
+            }
+        }
+    }
+    if (m_writer && !toRender.isEmpty()) {
+        m_writer->appendAudioBlock(TrackKind::Rendered, toRender, fmt,
+                                   startFrame, writeStartUs,
+                                   responseId, epochId, 0);
+    }
+}
+
 PlayoutInterval PlayoutTracker::finalizePlayback(const QString &responseId,
                                                  qint64 sinkFramesConsumedAtNativeRate,
                                                  qint64 renderedStartUs,
@@ -93,10 +133,13 @@ PlayoutInterval PlayoutTracker::finalizePlayback(const QString &responseId,
         auto it = m_responses.find(responseId);
         if (it == m_responses.end()) return interval;
         ResponseBuffer &rb = it.value();
+        // Idempotent finalize: repeated completions never double-write Rendered audio!
+        if (rb.finalized) return rb.finalInterval;
+
         fmt = rb.format;
         epochId = rb.epochId;
 
-        if (rb.playStartUs < 0) rb.playStartUs = renderedStartUs;
+        if (rb.playStartUs < 0) rb.playStartUs = std::max<qint64>(0, renderedStartUs);
         qint64 useStartUs = (renderedStartUs >= 0) ? renderedStartUs : rb.playStartUs;
 
         qint64 maxAllowed = rb.receivedFrames;
@@ -105,18 +148,19 @@ PlayoutInterval PlayoutTracker::finalizePlayback(const QString &responseId,
             qint64 deltaFrames = clampedConsumed - rb.renderedFrames;
             qint64 byteStart = rb.renderedFrames * fmt.frameBytes();
             qint64 byteLen = deltaFrames * fmt.frameBytes();
-            QByteArray rawSlice = rb.receivedPcm.mid(static_cast<int>(byteStart), static_cast<int>(byteLen));
-            toRender = applyGain(rawSlice, fmt, m_gain);
-            rb.renderedPcm.append(toRender);
-            rb.renderedFrames = clampedConsumed;
+            if (byteStart + byteLen <= rb.receivedPcm.size()) {
+                QByteArray rawSlice = rb.receivedPcm.mid(static_cast<int>(byteStart), static_cast<int>(byteLen));
+                toRender = applyGain(rawSlice, fmt, m_gain);
+                rb.renderedPcm.append(toRender);
+                rb.renderedFrames = clampedConsumed;
+                startFrame = m_renderedTimelineFrameCursor;
+                m_renderedTimelineFrameCursor += deltaFrames;
+            }
         }
 
         playedFrames = rb.renderedFrames;
         discardedFrames = std::max<qint64>(0, rb.receivedFrames - rb.renderedFrames);
         qint64 durUs = (playedFrames * 1'000'000LL) / std::max(1, fmt.sampleRateHz);
-
-        startFrame = m_renderedTimelineFrameCursor;
-        m_renderedTimelineFrameCursor += playedFrames;
 
         interval.responseId = responseId;
         interval.epochId = epochId;
@@ -132,6 +176,7 @@ PlayoutInterval PlayoutTracker::finalizePlayback(const QString &responseId,
         interval.uncertain = uncertain;
         interval.deviceId = m_deviceId;
         interval.reason = reason;
+        rb.finalInterval = interval;
         rb.finalized = true;
     }
 
@@ -142,6 +187,17 @@ PlayoutInterval PlayoutTracker::finalizePlayback(const QString &responseId,
     }
     emit playoutCommitted(interval);
     return interval;
+}
+
+void PlayoutTracker::releaseResponseBuffers(const QString &responseId) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_responses.find(responseId);
+    if (it != m_responses.end() && it->finalized) {
+        it->receivedPcm.clear();
+        it->receivedPcm.squeeze();
+        it->renderedPcm.clear();
+        it->renderedPcm.squeeze();
+    }
 }
 
 PlayoutInterval PlayoutTracker::cancelResponse(const QString &responseId,

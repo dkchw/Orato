@@ -57,6 +57,10 @@ set(V2_CORE_SOURCES
     src/models/SessionData.h
     src/audio/AudioUtils.h
     src/audio/AudioUtils.cpp
+    src/audio/LiveVoiceOutput.h
+    src/audio/LiveVoiceOutput.cpp
+    src/settings/AppSettings.h
+    src/settings/AppSettings.cpp
     src/session/SessionManager.h
     src/session/SessionManager.cpp
     src/conversation/ConversationTypes.h
@@ -87,6 +91,8 @@ set(V2_CORE_SOURCES
     src/conversation/SonioxClient.cpp
     src/conversation/OpenRouterClient.h
     src/conversation/OpenRouterClient.cpp
+    src/conversation/OpenRouterSttClient.h
+    src/conversation/OpenRouterSttClient.cpp
 )
 
 add_library(orato_v2_core STATIC ${V2_CORE_SOURCES})
@@ -112,8 +118,7 @@ endif()
 # -----------------------------------------------------------------------------
 # Application Sources
 # -----------------------------------------------------------------------------
-set(APP_SOURCES
-    src/main.cpp
+set(APP_LIB_SOURCES
     src/MainWindow.h
     src/MainWindow.cpp
     src/audio/AudioRecorder.h
@@ -155,7 +160,7 @@ set(APP_SOURCES
     resources/resources.qrc
 )
 
-add_executable(orato ${APP_SOURCES})
+add_executable(orato src/main.cpp ${APP_LIB_SOURCES})
 
 target_include_directories(orato PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -209,6 +214,28 @@ if(ORATO_BUILD_TESTS)
         endif()
         add_test(NAME orato_v2_suite COMMAND test_orato_v2)
         set_tests_properties(orato_v2_suite PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+        add_executable(test_orato_v4_window
+            tests/test_orato_v4_window.cpp
+            ${APP_LIB_SOURCES}
+        )
+        target_include_directories(test_orato_v4_window PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/whisper.cpp/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/whisper.cpp/ggml/include
+        )
+        target_link_libraries(test_orato_v4_window PRIVATE
+            orato_v2_core
+            whisper
+            Qt6::Widgets
+            Qt6::Svg
+            Qt6::Test
+        )
+        if(ORATO_ENABLE_CLOUD)
+            target_link_libraries(test_orato_v4_window PRIVATE Qt6::WebSockets)
+        endif()
+        add_test(NAME orato_v4_window_suite COMMAND test_orato_v4_window)
+        set_tests_properties(orato_v4_window_suite PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     else()
         message(STATUS "Qt6::Test not found; skipping automated tests.")
     endif()

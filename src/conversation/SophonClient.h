@@ -4,6 +4,8 @@
 #include <QString>
 #include <QTimer>
 #include <QJsonObject>
+#include <QMap>
+#include <QSet>
 #include <atomic>
 #include "ConversationTypes.h"
 #include "AudioFanout.h"
@@ -17,9 +19,9 @@ class QWebSocket;
 namespace OratoV2 {
 
 struct SophonConfig {
-    QString endpoint = QStringLiteral("wss://api.adventists.ai/sophon/v1/realtime?model=sophon-realtime-v2");
+    QString endpoint = QStringLiteral("wss://api.adventists.ai/sophon/v1/realtime");
     QString model = QStringLiteral("sophon-realtime-v2");
-    QString voice = QStringLiteral("default");
+    QString voice; // empty = omit voice field so server chooses its built-in default
     QString instructions = QStringLiteral("You are a friendly, patient language conversation partner.");
     QString continuitySummary;
     int maxSessionSeconds = 1800; // Documented 30-min paid session limit
@@ -47,6 +49,10 @@ public:
     void setBudgetController(BudgetController *b) { m_budget = b; }
     void setTrackWriter(TrackWriter *w) { m_writer = w; }
     void setAudioQueue(BoundedAudioQueue *q) { m_queue = q; }
+    void setClock(IClock *clock) { m_clock = clock ? clock : &m_defaultClock; }
+
+    QString lastDiagnosticsSummary() const;
+    QString lastError() const { return m_lastError; }
 
     bool connectSession(quint64 runGeneration,
                         const QString &epochId,
@@ -73,11 +79,13 @@ public:
 
 signals:
     void connected(quint64 runGen, const QString &epochId);
+    void sessionUpdated(quint64 runGen, const QString &epochId);
     void disconnected(quint64 runGen, const QString &epochId, const QString &reason);
     void responseCreated(quint64 runGen, const QString &responseId);
     void assistantAudioDelta(quint64 runGen, const QString &responseId, const QString &epochId,
                              const QByteArray &pcmBytes, const AudioFormatSpec &fmt, qint64 receivedAtUs, int seq);
-    void assistantTranscriptDelta(quint64 runGen, const QString &responseId, const QString &delta, bool isFinal);
+    void assistantAudioCompleted(quint64 runGen, const QString &responseId);
+    void assistantTranscriptDelta(quint64 runGen, const QString &responseId, const QString &accumulatedOrFinalText, bool isFinal);
     void assistantCancelled(quint64 runGen, const QString &responseId, qint64 sinkConsumedFrames);
     void responseCompleted(quint64 runGen, const QString &responseId);
     void sessionExpiringSoon(int remainingSeconds);
@@ -103,6 +111,16 @@ private:
     QString m_reservationId;
     QString m_activeResponseId;
     QString m_transcriptAccum;
+    QMap<QString, QString> m_transcriptByResponse;
+    QSet<QString> m_finalizedTranscriptResponses;
+    QSet<QString> m_completedResponses;
+    bool m_diagSocketOpen = false;
+    bool m_diagSessionAck = false;
+    bool m_diagFirstMicSent = false;
+    bool m_diagFirstReply = false;
+    bool m_diagFirstAudio = false;
+    QString m_lastStatus = QStringLiteral("off");
+    QString m_lastError;
     int m_audioSeq = 0;
     qint64 m_connectedAtMs = 0;
     bool m_expiryWarned = false;

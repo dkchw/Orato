@@ -90,6 +90,7 @@ private:
     QString m_userDraft;
     QList<ThreadMessage> m_context;
     QListWidget *m_ctxList = nullptr;
+    QPlainTextEdit *m_ctxPreview = nullptr;
     QLineEdit *m_modelEdit = nullptr;
     QSpinBox *m_maxTokensSpin = nullptr;
     QLabel *m_policyLabel = nullptr;
@@ -137,6 +138,7 @@ private:
     QCheckBox *m_zip64Check = nullptr;
     QCheckBox *m_sentMicCheck = nullptr;
     QCheckBox *m_includeLocalNotesCheck = nullptr;
+    QCheckBox *m_includeSessionMdCheck = nullptr;
     QLineEdit *m_redactEdit = nullptr;
     QLineEdit *m_destEdit = nullptr;
     QLabel *m_previewLabel = nullptr;

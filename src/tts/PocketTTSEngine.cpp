@@ -21,11 +21,7 @@ PocketTTSEngine::PocketTTSEngine(QObject *parent)
     m_voices.append({"lola", "Lola (Spanish)", "spanish"});
     m_voices.append({"giovanni", "Giovanni (Italian)", "italian"});
     m_voices.append({"rafael", "Rafael (Portuguese)", "portuguese"});
-
-    // Warm-up: Start persistent background server so synthesis is sub-second
-    if (isAvailable()) {
-        startServer(8989, "german", "juergen");
-    }
+    // Heavy TTS server starts on demand only (Phase 6: no eager startup spawn or dev-machine paths!)
 }
 
 PocketTTSEngine::~PocketTTSEngine() {
@@ -37,18 +33,20 @@ void PocketTTSEngine::detectEnvironment() {
     QStringList searchDirs = {
         QDir::currentPath() + "/pocket-tts",
         QCoreApplication::applicationDirPath() + "/pocket-tts",
-        QCoreApplication::applicationDirPath() + "/../pocket-tts",
-        "/run/host/home/dkchw/Documents/Code/Ongoing/Repo/Orato/pocket-tts"
+        QCoreApplication::applicationDirPath() + "/../pocket-tts"
     };
 
     for (const auto &dir : searchDirs) {
-        if (QDir(dir).exists()) {
+        if (!QDir(dir).exists()) continue;
+        QString venvBin = dir + "/.venv/bin/pocket-tts";
+        QFileInfo venvInfo(venvBin);
+        if (venvInfo.exists() && venvInfo.isExecutable()) {
             m_engineDir = dir;
-            QString venvBin = dir + "/.venv/bin/pocket-tts";
-            if (QFile::exists(venvBin)) {
-                m_executablePath = venvBin;
-                return;
-            }
+            m_executablePath = venvBin;
+            return;
+        }
+        if (m_engineDir.isEmpty() && QFile::exists(dir + "/pyproject.toml")) {
+            m_engineDir = dir;
         }
     }
 
@@ -59,17 +57,18 @@ void PocketTTSEngine::detectEnvironment() {
         return;
     }
 
-    // Check uv
+    // Check uv only if a real Pocket TTS project dir was found
     QString uvPath = QStandardPaths::findExecutable("uv");
     if (!uvPath.isEmpty() && !m_engineDir.isEmpty()) {
         m_useUv = true;
         m_executablePath = uvPath;
         return;
     }
+    m_engineDir.clear();
 }
 
 bool PocketTTSEngine::isAvailable() const {
-    return !m_executablePath.isEmpty() || !m_engineDir.isEmpty();
+    return !m_executablePath.isEmpty();
 }
 
 QList<VoiceInfo> PocketTTSEngine::availableVoices() const {
@@ -163,13 +162,13 @@ void PocketTTSEngine::generateSpeech(const QString &text,
     emit generationStarted(text);
 
     if (m_serverReady) {
-        generateViaHttp(text, outputPath, targetVoice);
+        generateViaHttp(text, outputPath, lang, targetVoice);
     } else {
         generateViaCli(text, outputPath, lang, targetVoice);
     }
 }
 
-void PocketTTSEngine::generateViaHttp(const QString &text, const QString &outputPath, const QString &voice) {
+void PocketTTSEngine::generateViaHttp(const QString &text, const QString &outputPath, const QString &lang, const QString &voice) {
     QUrl url(QString("http://127.0.0.1:%1/tts").arg(m_serverPort));
     QNetworkRequest request(url);
 
@@ -196,7 +195,7 @@ void PocketTTSEngine::generateViaHttp(const QString &text, const QString &output
     m_currentReply = m_netManager->post(request, multiPart);
     multiPart->setParent(m_currentReply);
 
-    connect(m_currentReply, &QNetworkReply::finished, this, [this, outputPath]() {
+    connect(m_currentReply, &QNetworkReply::finished, this, [this, outputPath, lang, voice]() {
         if (!m_currentReply) return;
         if (m_currentReply->error() == QNetworkReply::NoError) {
             QByteArray data = m_currentReply->readAll();
@@ -209,8 +208,8 @@ void PocketTTSEngine::generateViaHttp(const QString &text, const QString &output
                 emit generationFailed(tr("Failed to save audio to %1").arg(outputPath));
             }
         } else {
-            // Fall back to CLI if HTTP failed
-            generateViaCli(m_currentText, outputPath, "german", "juergen");
+            // Fall back to CLI preserving the requested language & voice (never hardcode German!)
+            generateViaCli(m_currentText, outputPath, lang, voice);
         }
         m_currentReply->deleteLater();
         m_currentReply = nullptr;

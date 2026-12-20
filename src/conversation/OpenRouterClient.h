@@ -78,6 +78,8 @@ public:
 
     void abortActive();
     bool isStreaming() const { return m_activeReply != nullptr; }
+    bool isFeedbackActive() const { return m_activeFeedbackReply != nullptr; }
+    bool isAnyRequestActive() const { return m_activeReply != nullptr || m_activeFeedbackReply != nullptr; }
 
 signals:
     void chatStreamStarted(quint64 runGen, const QString &messageId, const QString &model, const QStringList &contextIds);
@@ -95,10 +97,14 @@ private:
     TrackWriter *m_writer = nullptr;
     QNetworkAccessManager *m_nam = nullptr;
     QNetworkReply *m_activeReply = nullptr;
+    QNetworkReply *m_activeFeedbackReply = nullptr;
 
     quint64 m_activeRunGen = 0;
     QString m_activeMessageId;
     QString m_activeReservationId;
+    quint64 m_activeFeedbackRunGen = 0;
+    QString m_activeFeedbackReservationId;
+    bool m_feedbackAbortedByUser = false;
     QByteArray m_sseBuffer;
     bool m_abortedByUser = false;
     QString m_lastGenerationId;

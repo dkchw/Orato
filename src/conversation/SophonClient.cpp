@@ -3,8 +3,10 @@
 #include <QJsonDocument>
 #include <QNetworkRequest>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QSslConfiguration>
 #include <QDateTime>
+#include <QDebug>
 #include <algorithm>
 
 #if ORATO_HAS_CLOUD
@@ -40,6 +42,16 @@ int SophonClient::remainingSessionSeconds() const {
     return std::max(0, static_cast<int>(m_config.maxSessionSeconds - elapsedSec));
 }
 
+QString SophonClient::lastDiagnosticsSummary() const {
+    return QStringLiteral("socket=%1 sessionAck=%2 firstMic=%3 firstReply=%4 firstAudio=%5 status=%6")
+        .arg(m_diagSocketOpen ? "yes" : "no",
+             m_diagSessionAck ? "yes" : "no",
+             m_diagFirstMicSent ? "yes" : "no",
+             m_diagFirstReply ? "yes" : "no",
+             m_diagFirstAudio ? "yes" : "no",
+             m_lastStatus);
+}
+
 bool SophonClient::connectSession(quint64 runGeneration,
                                   const QString &epochId,
                                   const QString &takeId,
@@ -51,24 +63,40 @@ bool SophonClient::connectSession(quint64 runGeneration,
 #if !ORATO_HAS_CLOUD
     Q_UNUSED(runGeneration); Q_UNUSED(epochId); Q_UNUSED(takeId);
     Q_UNUSED(config); Q_UNUSED(runtimeApiKey); Q_UNUSED(reservationId);
-    emit errorOccurred(runGeneration, tr("Sophon WebSocket support is disabled in this build (missing Qt6WebSockets)."));
+    m_lastError = tr("Sophon WebSocket support is disabled in this build (missing Qt6WebSockets).");
+    m_lastStatus = QStringLiteral("disabled_at_build");
+    emit errorOccurred(runGeneration, m_lastError);
     return false;
 #else
     if (runtimeApiKey.trimmed().isEmpty()) {
-        emit errorOccurred(runGeneration, tr("No Sophon API key configured. Set SOPHON_API_KEY or configure desktop keyring."));
+        m_lastError = tr("No Sophon API key configured. Enter it in Settings → Cloud & Privacy or set SOPHON_API_KEY.");
+        m_lastStatus = QStringLiteral("missing_key");
+        emit errorOccurred(runGeneration, m_lastError);
         return false;
     }
 
     QUrl url(config.endpoint);
     if (!url.isValid() || (url.scheme() != "wss" && url.scheme() != "ws")) {
-        emit errorOccurred(runGeneration, tr("Invalid Sophon endpoint URL."));
+        m_lastError = tr("Invalid Sophon endpoint URL.");
+        m_lastStatus = QStringLiteral("invalid_endpoint");
+        emit errorOccurred(runGeneration, m_lastError);
         return false;
     }
     // Enforce verified TLS for wss:// (ws:// allowed only for localhost/127.0.0.1 tests)
     const bool isLocalhost = (url.host() == "127.0.0.1" || url.host() == "localhost" || url.host() == "::1");
     if (url.scheme() == "ws" && !isLocalhost) {
-        emit errorOccurred(runGeneration, tr("Refusing insecure ws:// connection to non-local host."));
+        m_lastError = tr("Refusing insecure ws:// connection to non-local host.");
+        m_lastStatus = QStringLiteral("insecure_endpoint");
+        emit errorOccurred(runGeneration, m_lastError);
         return false;
+    }
+
+    // Build ?model= query parameter from selected model so URL and model field always match (Phase 3)
+    if (!config.model.trimmed().isEmpty()) {
+        QUrlQuery q(url);
+        q.removeAllQueryItems(QStringLiteral("model"));
+        q.addQueryItem(QStringLiteral("model"), config.model.trimmed());
+        url.setQuery(q);
     }
 
     m_runGeneration = runGeneration;
@@ -78,6 +106,16 @@ bool SophonClient::connectSession(quint64 runGeneration,
     m_reservationId = reservationId;
     m_activeResponseId.clear();
     m_transcriptAccum.clear();
+    m_transcriptByResponse.clear();
+    m_finalizedTranscriptResponses.clear();
+    m_completedResponses.clear();
+    m_diagSocketOpen = false;
+    m_diagSessionAck = false;
+    m_diagFirstMicSent = false;
+    m_diagFirstReply = false;
+    m_diagFirstAudio = false;
+    m_lastStatus = QStringLiteral("connecting");
+    m_lastError.clear();
     m_audioSeq = 0;
     m_expiryWarned = false;
 
@@ -90,7 +128,10 @@ bool SophonClient::connectSession(quint64 runGeneration,
 
     connect(m_socket, &QWebSocket::connected, this, [this]() {
         m_connected.store(true);
+        m_diagSocketOpen = true;
+        m_lastStatus = QStringLiteral("socket_open");
         m_connectedAtMs = QDateTime::currentMSecsSinceEpoch();
+        qInfo() << "[Sophon] connected epoch=" << m_epochId << "gen=" << m_runGeneration << "model=" << m_config.model;
         sendSessionUpdate();
         m_pumpTimer.start();
         emit connected(m_runGeneration, m_epochId);
@@ -99,6 +140,8 @@ bool SophonClient::connectSession(quint64 runGeneration,
     connect(m_socket, &QWebSocket::disconnected, this, [this]() {
         bool wasConnected = m_connected.exchange(false);
         m_pumpTimer.stop();
+        m_lastStatus = QStringLiteral("disconnected");
+        qInfo() << "[Sophon] disconnected epoch=" << m_epochId << "gen=" << m_runGeneration << "wasConnected=" << wasConnected;
         if (wasConnected) {
             emit disconnected(m_runGeneration, m_epochId, QStringLiteral("socket_closed"));
         }
@@ -117,7 +160,10 @@ bool SophonClient::connectSession(quint64 runGeneration,
 
     connect(m_socket, &QWebSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
         QString errMsg = m_socket ? m_socket->errorString() : QStringLiteral("Unknown socket error");
-        emit errorOccurred(m_runGeneration, SecurityUtils::redactSecrets(errMsg));
+        m_lastError = SecurityUtils::redactSecrets(errMsg);
+        m_lastStatus = QStringLiteral("error");
+        qWarning() << "[Sophon] socket error epoch=" << m_epochId << ":" << m_lastError;
+        emit errorOccurred(m_runGeneration, m_lastError);
     });
 
     QNetworkRequest req(url);
@@ -157,11 +203,14 @@ void SophonClient::sendSessionUpdate() {
     }
     QJsonObject session{
         {"instructions", instr},
-        {"voice", m_config.voice},
         {"input_audio_format", "pcm16"},
         {"output_audio_format", "pcm16"},
         {"turn_detection", QJsonObject{{"type", "server_vad"}, {"interrupt_response", false}}}
     };
+    const QString voiceTrimmed = m_config.voice.trimmed();
+    if (!voiceTrimmed.isEmpty() && voiceTrimmed.compare(QStringLiteral("default"), Qt::CaseInsensitive) != 0) {
+        session["voice"] = voiceTrimmed;
+    }
     QJsonObject payload{{"type", "session.update"}, {"session", session}};
     QByteArray raw = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     m_socket->sendTextMessage(QString::fromUtf8(raw));
@@ -199,10 +248,12 @@ bool SophonClient::sendAudioAppend(const SentAudioBlock &block) {
     QByteArray b64 = block.pcm16le.toBase64();
     QJsonObject payload{
         {"type", "input_audio_buffer.append"},
-        {"audio", QString::fromLatin1(b64)}
+        {"audio", QString::fromLatin1(b64)},
+        {"sample_rate_hz", block.sampleRateHz > 0 ? block.sampleRateHz : 16000}
     };
     QByteArray raw = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     m_socket->sendTextMessage(QString::fromUtf8(raw));
+    m_diagFirstMicSent = true;
     m_bytesSent.fetch_add(raw.size());
     emit networkBytesTransferred(raw.size(), 0);
     // Log metadata only — NEVER copy Base64 audio into JSONL logs!
@@ -249,12 +300,25 @@ void SophonClient::handleServerEventJson(const QJsonObject &msg, qint64 nowUs) {
     const QString type = msg["type"].toString();
     logSanitized(QStringLiteral("server"), msg);
 
+    if (type == "session.created" || type == "session.updated") {
+        m_diagSessionAck = true;
+        m_lastStatus = QStringLiteral("ready");
+        qInfo() << "[Sophon]" << type << "epoch=" << m_epochId;
+        if (type == "session.updated") {
+            emit sessionUpdated(m_runGeneration, m_epochId);
+        }
+        return;
+    }
     if (type == "response.created") {
         QJsonObject respObj = msg["response"].toObject();
         QString rid = respObj["id"].toString(msg["response_id"].toString(newId("resp")));
         m_activeResponseId = rid;
         m_transcriptAccum.clear();
+        m_transcriptByResponse[rid] = QString();
+        m_diagFirstReply = true;
+        m_lastStatus = QStringLiteral("speaking");
         m_audioSeq = 0;
+        qInfo() << "[Sophon] response.created rid=" << rid;
         emit responseCreated(m_runGeneration, rid);
     } else if (type == "response.output_audio.delta" || type == "response.audio.delta") {
         QString rid = msg["response_id"].toString(m_activeResponseId);
@@ -263,30 +327,68 @@ void SophonClient::handleServerEventJson(const QJsonObject &msg, qint64 nowUs) {
         QByteArray pcm = QByteArray::fromBase64(b64);
         int sr = msg["sample_rate_hz"].toInt(m_config.outputSampleRateHz);
         if (!pcm.isEmpty()) {
+            if (!m_diagFirstAudio) {
+                qInfo() << "[Sophon] first audio chunk rid=" << rid << "bytes=" << pcm.size() << "sr=" << sr;
+            }
+            m_diagFirstAudio = true;
             AudioFormatSpec fmt{sr, 1, QStringLiteral("pcm_s16le"), 2};
             emit assistantAudioDelta(m_runGeneration, rid, m_epochId, pcm, fmt, nowUs, ++m_audioSeq);
         }
-    } else if (type == "response.output_audio_transcript.delta" || type == "response.audio_transcript.delta") {
+    } else if (type == "response.output_audio.done" || type == "response.audio.done") {
         QString rid = msg["response_id"].toString(m_activeResponseId);
+        if (!rid.isEmpty()) {
+            emit assistantAudioCompleted(m_runGeneration, rid);
+        }
+    } else if (type == "response.output_audio_transcript.delta" || type == "response.audio_transcript.delta" ||
+               type == "response.text.delta") {
+        QString rid = msg["response_id"].toString(m_activeResponseId);
+        if (rid.isEmpty()) rid = newId("resp");
         QString delta = msg["delta"].toString();
-        m_transcriptAccum.append(delta);
-        emit assistantTranscriptDelta(m_runGeneration, rid, delta, false);
-    } else if (type == "response.output_audio_transcript.done" || type == "response.audio_transcript.done") {
+        // Accumulate PER response ID so consecutive deltas produce "Guten Tag!", never just "Tag!" (R6)
+        QString &accum = m_transcriptByResponse[rid];
+        accum.append(delta);
+        m_transcriptAccum = accum;
+        emit assistantTranscriptDelta(m_runGeneration, rid, accum, false);
+    } else if (type == "response.output_audio_transcript.done" || type == "response.audio_transcript.done" ||
+               type == "response.text.done") {
         QString rid = msg["response_id"].toString(m_activeResponseId);
-        QString text = msg["transcript"].toString(m_transcriptAccum);
-        emit assistantTranscriptDelta(m_runGeneration, rid, text, true);
+        if (rid.isEmpty()) rid = m_activeResponseId;
+        if (!rid.isEmpty() && !m_finalizedTranscriptResponses.contains(rid)) {
+            QString fallback = m_transcriptByResponse.value(rid, m_transcriptAccum);
+            QString text = msg.contains("transcript") ? msg["transcript"].toString()
+                         : (msg.contains("text") ? msg["text"].toString() : fallback);
+            m_transcriptByResponse[rid] = text;
+            m_finalizedTranscriptResponses.insert(rid);
+            emit assistantTranscriptDelta(m_runGeneration, rid, text, true);
+        }
     } else if (type == "audio.cancelled") {
         QString rid = msg["response_id"].toString(m_activeResponseId);
         qint64 consumed = msg["sink_frames_consumed_at_native_rate"].toInteger(0);
         if (rid == m_activeResponseId) m_activeResponseId.clear();
+        m_lastStatus = QStringLiteral("ready");
         emit assistantCancelled(m_runGeneration, rid, consumed);
     } else if (type == "response.done") {
         QString rid = msg["response"].toObject()["id"].toString(msg["response_id"].toString(m_activeResponseId));
-        if (rid == m_activeResponseId) m_activeResponseId.clear();
-        emit responseCompleted(m_runGeneration, rid);
+        if (!rid.isEmpty() && !m_completedResponses.contains(rid)) {
+            m_completedResponses.insert(rid);
+            // If no explicit transcript.done arrived, finalize accumulated text once now (R6)!
+            if (!m_finalizedTranscriptResponses.contains(rid)) {
+                const QString accum = m_transcriptByResponse.value(rid);
+                if (!accum.isEmpty()) {
+                    m_finalizedTranscriptResponses.insert(rid);
+                    emit assistantTranscriptDelta(m_runGeneration, rid, accum, true);
+                }
+            }
+            if (rid == m_activeResponseId) m_activeResponseId.clear();
+            m_lastStatus = QStringLiteral("ready");
+            emit responseCompleted(m_runGeneration, rid);
+        }
     } else if (type == "error") {
         QString errMsg = msg["error"].toObject()["message"].toString(msg["message"].toString("Sophon error"));
-        emit errorOccurred(m_runGeneration, SecurityUtils::redactSecrets(errMsg));
+        m_lastError = SecurityUtils::redactSecrets(errMsg);
+        m_lastStatus = QStringLiteral("error");
+        qWarning() << "[Sophon] server error epoch=" << m_epochId << ":" << m_lastError;
+        emit errorOccurred(m_runGeneration, m_lastError);
     }
 }
 

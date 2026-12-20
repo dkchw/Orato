@@ -20,6 +20,10 @@
 #include <QApplication>
 #include <QPlainTextEdit>
 #include <QTextEdit>
+#include <QMenu>
+#include <QProgressDialog>
+#include <QThread>
+#include <QPointer>
 #include <cmath>
 #include "widgets/ModelManagerDialog.h"
 #include "widgets/ConfigDialog.h"
@@ -29,56 +33,36 @@
 #include "conversation/SessionExporter.h"
 #include "conversation/SecurityUtils.h"
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent) {
+MainWindow::MainWindow(QWidget *parent, const QString &prefsOverridePath, bool testMode)
+    : QMainWindow(parent)
+    , m_prefsOverridePath(prefsOverridePath)
+    , m_testMode(testMode) {
     setWindowTitle(tr("Orato — Speech & Pronunciation Studio"));
     setWindowIcon(QIcon(":/icons/orato.png"));
     resize(1320, 880);
     setMinimumSize(780, 520);
 
-    // Modern clean dark theme with high contrast and legible typography
-    setStyleSheet(
-        "QMainWindow { background-color: #0f1013; color: #f8fafc; }"
-        "QWidget { color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }"
-        "QSplitter::handle { background-color: #272a34; }"
-        "QSplitter::handle:horizontal { width: 4px; }"
-        "QSplitter::handle:vertical { height: 4px; }"
-        "QSplitter::handle:hover { background-color: #4f46e5; }"
-        "QGroupBox { font-weight: 600; border: 1px solid #272a34; border-radius: 6px; margin-top: 10px; padding-top: 12px; }"
-        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #818cf8; }"
-        "QPushButton { background-color: #1e2129; border: 1px solid #333846; border-radius: 5px; padding: 4px 8px; color: #f8fafc; font-size: 12px; font-weight: 500; }"
-        "QPushButton:hover { background-color: #2a2e3b; border-color: #4f46e5; }"
-        "QPushButton:pressed { background-color: #16181f; }"
-        "QPushButton:disabled { background-color: #181a20; color: #64748b; border-color: #252833; }"
-        "QComboBox { background-color: #1a1c23; border: 1px solid #333846; border-radius: 5px; padding: 4px 10px; color: #f8fafc; min-height: 24px; font-size: 12px; }"
-        "QComboBox::drop-down { border: none; width: 20px; }"
-        "QComboBox QAbstractItemView { background-color: #1a1c23; color: #f8fafc; selection-background-color: #4338ca; border: 1px solid #333846; }"
-        "QLineEdit { background-color: #1a1c23; border: 1px solid #333846; border-radius: 5px; padding: 6px 10px; color: #f8fafc; font-size: 12px; }"
-        "QLineEdit:focus { border-color: #6366f1; background-color: #20232c; }"
-        "QSlider::groove:horizontal { height: 5px; background: #272a34; border-radius: 2px; }"
-        "QSlider::sub-page:horizontal { background: #4f46e5; border-radius: 2px; }"
-        "QSlider::handle:horizontal { background: #818cf8; width: 14px; margin-top: -5px; margin-bottom: -5px; border-radius: 7px; }"
-        "QTabWidget::pane { border: 1px solid #272a34; background-color: #14161c; border-radius: 6px; }"
-        "QTabBar::tab { background: #1a1c23; color: #94a3b8; padding: 8px 16px; border-top-left-radius: 5px; border-top-right-radius: 5px; margin-right: 3px; font-weight: 600; font-size: 12px; }"
-        "QTabBar::tab:selected { background: #14161c; color: #818cf8; border: 1px solid #272a34; border-bottom: none; }"
-        "QTabBar::tab:hover:!selected { background: #222631; color: #e2e8f0; }"
-        "QListWidget { background-color: #14161c; border: 1px solid #272a34; border-radius: 6px; outline: none; }"
-        "QListWidget::item { padding: 9px; border-bottom: 1px solid #1e2129; border-radius: 4px; margin: 1px 2px; }"
-        "QListWidget::item:selected { background-color: #262a36; color: #818cf8; }"
-        "QListWidget::item:hover:!selected { background-color: #1a1c23; }"
-        "QStatusBar { background-color: #14161c; color: #94a3b8; border-top: 1px solid #20232b; font-size: 11px; }"
-    );
+    m_prefs = OratoV2::AppSettingsStore::load(m_prefsOverridePath);
+    m_sidebarOnRight = m_prefs.sidebarOnRight;
+    m_savedSidebarWidth = m_prefs.sidebarWidth;
 
     // Core managers
     m_recorder = new AudioRecorder(this);
+    m_recorder->setInputGain(m_prefs.inputGain);
     m_player = new AudioPlayer(this);
+    m_player->setVolume(m_prefs.monitorVolumePercent / 100.0f);
     m_whisper = new WhisperEngine(this);
+    m_whisper->setLanguage(m_prefs.defaultLanguage);
+    m_whisper->setTranslate(m_prefs.whisperTranslateToEnglish);
+    if (m_prefs.whisperThreads > 0) m_whisper->setThreads(m_prefs.whisperThreads);
+    if (!m_prefs.whisperModelPath.isEmpty()) m_whisper->setModelPath(m_prefs.whisperModelPath);
     m_modelManager = new ModelManager(this);
     m_tts = new PocketTTSEngine(this);
     m_sessionManager = new SessionManager(this);
 
     setupConversationSubsystem();
     setupUi();
+    applyThemeAndPreferences(m_prefs);
 
     // Setup Keyboard Shortcuts (guarded so typing NEVER triggers recording/replay!)
     auto *spaceShortcut = new QShortcut(QKeySequence(Qt::Key_Space), this);
@@ -115,22 +99,24 @@ MainWindow::MainWindow(QWidget *parent)
     refreshModelList();
     updateSessionList();
 
-    // Background Model Preloading (Zero Cold Start)
-    QString defaultModelPath;
-    for (const auto &p : m_modelManager->presetModels()) {
-        if (m_modelManager->isModelInstalled(p.id)) {
-            defaultModelPath = m_modelManager->getModelPath(p.id);
-            break;
+    // Optional background Whisper preload only outside test mode
+    QString defaultModelPath = m_prefs.whisperModelPath;
+    if (!m_testMode) {
+        if (defaultModelPath.isEmpty() || !QFile::exists(defaultModelPath)) {
+            for (const auto &p : m_modelManager->presetModels()) {
+                if (m_modelManager->isModelInstalled(p.id)) {
+                    defaultModelPath = m_modelManager->getModelPath(p.id);
+                    break;
+                }
+            }
         }
-    }
-    if (defaultModelPath.isEmpty()) {
-        auto models = m_modelManager->installedModels();
-        if (!models.isEmpty()) {
-            defaultModelPath = models.first().filePath;
+        if (defaultModelPath.isEmpty()) {
+            auto models = m_modelManager->installedModels();
+            if (!models.isEmpty()) defaultModelPath = models.first().filePath;
         }
-    }
-    if (!defaultModelPath.isEmpty()) {
-        m_whisper->preloadModel(defaultModelPath);
+        if (!defaultModelPath.isEmpty()) {
+            m_whisper->preloadModel(defaultModelPath);
+        }
     }
 
     // Load initial session
@@ -141,7 +127,119 @@ MainWindow::MainWindow(QWidget *parent)
         onNewSession();
     }
 
-    statusBar()->showMessage(tr("Ready. Whisper & Pocket TTS preloaded."));
+    // Truthful readiness status (never claims heavy engines are preloaded if absent — Phase 6!)
+    QStringList readyParts;
+    readyParts << (m_recorder->defaultDevice().isNull() ? tr("No mic detected") : tr("Mic ready"));
+    readyParts << (defaultModelPath.isEmpty() ? tr("No Whisper model") : tr("Whisper model found"));
+    readyParts << (m_tts->isAvailable() ? tr("Pocket TTS on-demand") : tr("Pocket TTS missing"));
+    statusBar()->showMessage(readyParts.join(QStringLiteral(" · ")));
+}
+
+MainWindow::~MainWindow() {
+    // Disconnect cloud & recorder callbacks before child widgets are destroyed
+    if (m_recordSonioxClient) {
+        m_recordSonioxClient->disconnect(this);
+        m_recordSonioxClient->disconnectImmediately(QStringLiteral("window_destroyed"));
+    }
+    if (m_sophonClient) {
+        m_sophonClient->disconnect(this);
+        m_sophonClient->disconnectImmediately(QStringLiteral("window_destroyed"));
+    }
+    if (m_sonioxClient) {
+        m_sonioxClient->disconnect(this);
+        m_sonioxClient->disconnectImmediately(QStringLiteral("window_destroyed"));
+    }
+    if (m_openRouterClient) {
+        m_openRouterClient->disconnect(this);
+        m_openRouterClient->abortActive();
+    }
+    if (m_openRouterSttClient) {
+        m_openRouterSttClient->disconnect(this);
+        m_openRouterSttClient->cancel();
+    }
+    if (m_recorder) {
+        m_recorder->disconnect(this);
+        if (m_recorder->state() != AudioRecorder::State::Stopped) {
+            m_recorder->stopRecording();
+        }
+    }
+    if (m_convController) {
+        m_convController->disconnect(this);
+        m_convController->closeTake();
+    }
+}
+
+void MainWindow::applyThemeAndPreferences(const OratoV2::AppPreferences &prefs) {
+    m_prefs = prefs;
+    if (prefs.theme == QStringLiteral("light")) {
+        setStyleSheet(
+            "QMainWindow { background-color: #f4f6f9; color: #0f172a; }"
+            "QWidget { color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif; }"
+            "QPushButton { background-color: #e2e8f0; border: 1px solid #cbd5e1; border-radius: 5px; padding: 4px 8px; color: #0f172a; font-size: 12px; }"
+            "QPushButton:hover { background-color: #cbd5e1; }"
+            "QComboBox, QLineEdit, QPlainTextEdit, QListWidget { background-color: #ffffff; border: 1px solid #cbd5e1; color: #0f172a; border-radius: 5px; }"
+            "QStatusBar { background-color: #e2e8f0; color: #334155; border-top: 1px solid #cbd5e1; font-size: 11px; }"
+        );
+    } else {
+        setStyleSheet(
+            "QMainWindow { background-color: #0f1013; color: #f8fafc; }"
+            "QWidget { color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }"
+            "QSplitter::handle { background-color: #272a34; }"
+            "QSplitter::handle:horizontal { width: 4px; }"
+            "QSplitter::handle:vertical { height: 4px; }"
+            "QSplitter::handle:hover { background-color: #4f46e5; }"
+            "QGroupBox { font-weight: 600; border: 1px solid #272a34; border-radius: 6px; margin-top: 10px; padding-top: 12px; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #818cf8; }"
+            "QPushButton { background-color: #1e2129; border: 1px solid #333846; border-radius: 5px; padding: 4px 8px; color: #f8fafc; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background-color: #2a2e3b; border-color: #4f46e5; }"
+            "QPushButton:pressed { background-color: #16181f; }"
+            "QPushButton:disabled { background-color: #181a20; color: #64748b; border-color: #252833; }"
+            "QComboBox { background-color: #1a1c23; border: 1px solid #333846; border-radius: 5px; padding: 3px 8px; color: #f8fafc; min-height: 22px; font-size: 12px; }"
+            "QComboBox::drop-down { border: none; width: 18px; }"
+            "QComboBox QAbstractItemView { background-color: #1a1c23; color: #f8fafc; selection-background-color: #4338ca; border: 1px solid #333846; }"
+            "QLineEdit { background-color: #1a1c23; border: 1px solid #333846; border-radius: 5px; padding: 4px 8px; color: #f8fafc; font-size: 12px; }"
+            "QLineEdit:focus { border-color: #6366f1; background-color: #20232c; }"
+            "QSlider::groove:horizontal { height: 5px; background: #272a34; border-radius: 2px; }"
+            "QSlider::sub-page:horizontal { background: #4f46e5; border-radius: 2px; }"
+            "QSlider::handle:horizontal { background: #818cf8; width: 14px; margin-top: -5px; margin-bottom: -5px; border-radius: 7px; }"
+            "QTabWidget::pane { border: 1px solid #272a34; background-color: #14161c; border-radius: 6px; }"
+            "QTabBar::tab { background: #1a1c23; color: #94a3b8; padding: 6px 14px; border-top-left-radius: 5px; border-top-right-radius: 5px; margin-right: 3px; font-weight: 600; font-size: 12px; }"
+            "QTabBar::tab:selected { background: #14161c; color: #818cf8; border: 1px solid #272a34; border-bottom: none; }"
+            "QTabBar::tab:hover:!selected { background: #222631; color: #e2e8f0; }"
+            "QListWidget { background-color: #14161c; border: 1px solid #272a34; border-radius: 6px; outline: none; }"
+            "QListWidget::item { padding: 8px; border-bottom: 1px solid #1e2129; border-radius: 4px; margin: 1px 2px; }"
+            "QListWidget::item:selected { background-color: #262a36; color: #818cf8; }"
+            "QListWidget::item:hover:!selected { background-color: #1a1c23; }"
+            "QStatusBar { background-color: #14161c; color: #94a3b8; border-top: 1px solid #20232b; font-size: 11px; }"
+        );
+    }
+    QFont f = font();
+    f.setPointSizeF(std::max(8.0, 10.0 * prefs.fontScalePercent / 100.0));
+    setFont(f);
+    if (m_recorder) m_recorder->setInputGain(prefs.inputGain);
+    if (m_player) m_player->setVolume(prefs.monitorVolumePercent / 100.0f);
+    if (m_convController) {
+        m_convController->setSettings(prefs.toConversationSettings());
+        if (m_convController->liveVoiceOutput()) {
+            m_convController->liveVoiceOutput()->setOutputDeviceId(prefs.outputDeviceId);
+            m_convController->liveVoiceOutput()->setVolume(prefs.monitorVolumePercent / 100.0f);
+        }
+    }
+    if (m_recordTransModeCombo) {
+        int idx = m_recordTransModeCombo->findData(static_cast<int>(prefs.recordTranscriptionMode));
+        if (idx >= 0) m_recordTransModeCombo->setCurrentIndex(idx);
+    }
+    if (m_openRouterSttModelCombo) {
+        m_openRouterSttModelCombo->blockSignals(true);
+        if (!prefs.openRouterSttModel.trimmed().isEmpty() &&
+            m_openRouterSttModelCombo->findText(prefs.openRouterSttModel.trimmed()) < 0) {
+            m_openRouterSttModelCombo->addItem(prefs.openRouterSttModel.trimmed(), prefs.openRouterSttModel.trimmed());
+        }
+        m_openRouterSttModelCombo->setCurrentText(prefs.openRouterSttModel);
+        m_openRouterSttModelCombo->blockSignals(false);
+    }
+    updateRecordTranscriptionUi();
+    if (m_convWorkspace) m_convWorkspace->refreshSetupSummary();
 }
 
 void MainWindow::setupUi() {
@@ -167,26 +265,37 @@ void MainWindow::setupUi() {
     m_studioWidget = new QWidget(m_mainSplitter);
     m_studioWidget->setMinimumWidth(450);
     auto *studioLayout = new QVBoxLayout(m_studioWidget);
-    studioLayout->setContentsMargins(6, 4, 4, 4);
-    studioLayout->setSpacing(6);
+    studioLayout->setContentsMargins(4, 3, 4, 3);
+    studioLayout->setSpacing(4);
 
-    // Top Bar (Recording + STT controls)
-    m_topBarWidget = new QWidget(m_studioWidget);
-    setupTopBar(m_topBarWidget);
-    studioLayout->addWidget(m_topBarWidget);
+    // Shared Session Header (OUTSIDE Record/Conversation workspace stack — Phase 5 / R7!)
+    auto *sharedHeader = new QWidget(m_studioWidget);
+    setupSessionHeader(sharedHeader);
+    studioLayout->addWidget(sharedHeader);
 
-    // Waveform Timeline Area
-    m_legacyWaveformContainer = new QWidget(m_studioWidget);
+    // Top-level workspace stack: Page 0 = Record, Page 1 = Conversation
+    m_topModeStack = new QStackedWidget(m_studioWidget);
+
+    // --- Page 0: Record Workspace (Record toolbar + waveform + Notes/Sentences/Tabs) ---
+    m_recordPage = new QWidget(m_topModeStack);
+    auto *recordLayout = new QVBoxLayout(m_recordPage);
+    recordLayout->setContentsMargins(0, 0, 0, 0);
+    recordLayout->setSpacing(4);
+
+    m_topBarWidget = new QWidget(m_recordPage);
+    setupRecordToolbar(m_topBarWidget);
+    recordLayout->addWidget(m_topBarWidget);
+
+    m_legacyWaveformContainer = new QWidget(m_recordPage);
     setupWaveformArea(m_legacyWaveformContainer);
-    studioLayout->addWidget(m_legacyWaveformContainer);
+    recordLayout->addWidget(m_legacyWaveformContainer);
 
-    // Workspace Area: Stacked widget containing Splitter mode (Note + Transcript) or Tabs mode
-    m_workspaceStack = new QStackedWidget(m_studioWidget);
+    m_workspaceStack = new QStackedWidget(m_recordPage);
 
-    // Sub-components: Note Editor & Sentence List
     m_noteEditor = new MarkdownNoteEditor(this);
     connect(m_noteEditor, &MarkdownNoteEditor::textChanged, this, [this]() {
         m_currentSession.noteMarkdown = m_noteEditor->markdownText();
+        m_notesDirty = true;
     });
     connect(m_noteEditor, &MarkdownNoteEditor::timestampClicked,
             this, &MainWindow::onNoteTimestampClicked);
@@ -204,10 +313,12 @@ void MainWindow::setupUi() {
     });
     connect(m_sentenceListView, &SentenceListView::segmentsChanged, this, [this]() {
         m_currentSession.segments = m_sentenceListView->segments();
+        if (auto *t = m_currentSession.currentTake(); t && !m_sessionManager->isConversationTake(*t)) {
+            t->segments = m_currentSession.segments;
+        }
         m_waveformWidget->setSegments(m_currentSession.segments);
     });
 
-    // Page 0: Resizable Workspace Splitter (for Stacked Note-over-Transcript or Side-by-Side)
     m_workspaceSplitter = new QSplitter(Qt::Vertical, m_workspaceStack);
     m_workspaceSplitter->addWidget(m_noteEditor);
     m_workspaceSplitter->addWidget(m_sentenceListView);
@@ -215,21 +326,43 @@ void MainWindow::setupUi() {
     m_workspaceSplitter->setStretchFactor(1, 1);
     m_workspaceStack->addWidget(m_workspaceSplitter);
 
-    // Page 1: Tabbed Widget (Sentences, Notes, TTS Studio, Models)
     m_tabWidget = new QTabWidget(m_workspaceStack);
-
     auto *ttsTabWidget = new QWidget(this);
     setupTtsStudioTab(ttsTabWidget);
     m_tabWidget->addTab(ttsTabWidget, QIcon(":/icons/volume.svg"), tr("TTS Studio"));
-
     auto *modelTabWidget = new QWidget(this);
     setupModelManagerTab(modelTabWidget);
     m_tabWidget->addTab(modelTabWidget, QIcon(":/icons/cpu.svg"), tr("Whisper Models"));
-
     m_workspaceStack->addWidget(m_tabWidget);
 
-    // Page 2: V2 Conversation Workspace (Chat / Audio / Split + persistent Stop/Budget controls)
-    m_convWorkspace = new OratoV2::ConversationWorkspaceWidget(m_convController, m_workspaceStack);
+    recordLayout->addWidget(m_workspaceStack, 1);
+    m_topModeStack->addWidget(m_recordPage);
+
+    // --- Page 1: Conversation Workspace (NO Record, Append, Retake, or Whisper controls!) ---
+    m_convWorkspace = new OratoV2::ConversationWorkspaceWidget(m_convController, m_topModeStack);
+    connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::startConversationRequested, this,
+            [this](const OratoV2::ResumeSelection &sel) {
+        ensureConversationTakeForAction();
+        QString err;
+        if (!m_convController->startWithSelection(sel, &err)) {
+            QMessageBox::warning(this, tr("Cannot Start Conversation"), err);
+            m_convWorkspace->refreshSetupSummary();
+        } else {
+            m_convWorkspace->reloadCurrentTake();
+        }
+    });
+    connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::localNoteFromSetupRequested, this,
+            [this](const QString &text) {
+        ensureConversationTakeForAction();
+        m_convController->addLocalNote(text);
+        m_convWorkspace->reloadCurrentTake();
+    });
+    connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::askAiFromSetupRequested, this,
+            [this](const QString &text) {
+        ensureConversationTakeForAction();
+        m_convWorkspace->reloadCurrentTake();
+        emit m_convWorkspace->chatView()->askAiRequested(text);
+    });
     connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::loadDemoRequested, this, &MainWindow::onLoadOfflineDemo);
     connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::exportRequested, this, &MainWindow::onExportConversation);
     connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::importArchiveRequested, this, &MainWindow::onImportConversationArchive);
@@ -239,17 +372,37 @@ void MainWindow::setupUi() {
     connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::recordRetryRequested, this, [this](const QString &fid, const QString &cid) {
         onContinueInNewConversationTake(fid, cid);
     });
+    connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::testSpeakerRequested, this, [this]() {
+        if (m_convController && m_convController->liveVoiceOutput()) {
+            QString err;
+            if (!m_convController->liveVoiceOutput()->playLocalTestTone(&err)) {
+                QMessageBox::warning(this, tr("Speaker Test Failed"), err);
+            } else {
+                statusBar()->showMessage(tr("Playing local test tone ($0)."), 2500);
+            }
+        }
+    });
     connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::settingsRequested, this, [this]() {
-        ConfigDialog dlg(m_whisper, m_modelManager, m_tts, m_player, m_sidebarOnRight, this, m_convController);
+        ConfigDialog dlg(m_whisper, m_modelManager, m_tts, m_player, m_sidebarOnRight, this, m_convController, m_prefs);
+        connect(&dlg, &ConfigDialog::preferencesApplied, this, [this](const OratoV2::AppPreferences &p) {
+            applyThemeAndPreferences(p);
+            OratoV2::AppSettingsStore::save(p, m_prefsOverridePath);
+            refreshModelList();
+        });
+        connect(&dlg, &ConfigDialog::sidebarDockSideChanged, this, [this](bool onRight) {
+            if (onRight != m_sidebarOnRight) onToggleSidebarDockSide();
+        });
+        connect(&dlg, &ConfigDialog::openModelManagerRequested, this, &MainWindow::onOpenModelManager);
+        connect(&dlg, &ConfigDialog::testSpeakerRequested, m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::testSpeakerRequested);
         dlg.openConversationTab();
         dlg.exec();
+        if (m_convWorkspace) m_convWorkspace->refreshSetupSummary();
     });
     connect(m_convWorkspace, &OratoV2::ConversationWorkspaceWidget::askAiSendRequested, this,
             [this](const QString &draft, const QList<QPair<QString, QString>> &ctx,
                    const QStringList &ctxIds, const QString &model, int maxTokens) {
         if (!m_convController || !m_openRouterClient) return;
         QString msgId = OratoV2::newId("ask");
-        // Append learner typed message first
         OratoV2::ThreadMessage um;
         um.id = OratoV2::newId("user");
         um.threadId = m_convController->threadId();
@@ -274,7 +427,7 @@ void MainWindow::setupUi() {
 
         QString err;
         QString key = OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::OpenRouter);
-        if (!m_openRouterClient->sendStreamingChat(m_convController->runGeneration(), req, key, &err)) {
+        if (!m_openRouterClient->sendStreamingChat(m_convController->textGeneration(), req, key, &err)) {
             QMessageBox::warning(this, tr("Ask AI Blocked"), err);
         } else {
             m_convWorkspace->chatView()->composer()->clear();
@@ -294,7 +447,7 @@ void MainWindow::setupUi() {
         req.config = {cfg.openRouterEndpoint, cfg.openRouterModel, cfg.openRouterRequireZdr, cfg.openRouterDenyDataCollection, cfg.openRouterMaxOutputTokens};
         QString err;
         QString key = OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::OpenRouter);
-        if (!m_openRouterClient->sendFeedbackReview(m_convController->runGeneration(), req, key, &err)) {
+        if (!m_openRouterClient->sendFeedbackReview(m_convController->textGeneration(), req, key, &err)) {
             QMessageBox::warning(this, tr("Review Blocked"), err);
         }
     });
@@ -304,7 +457,10 @@ void MainWindow::setupUi() {
         m_pendingConvTtsFeedbackId = feedbackId;
         QString outDir = m_sessionManager->getTtsDirectory(m_currentSession.id);
         QDir().mkpath(outDir);
-        QString outPath = QString("%1/synthetic_%2.wav").arg(outDir, feedbackId);
+        const QString lang = m_currentSession.language;
+        const QString voice = OratoV2::AppSettingsStore::preferredTtsVoice(m_prefs, lang);
+        const QString hash = OratoV2::SecurityUtils::sha256Bytes((text + "|" + lang + "|" + voice).toUtf8()).left(10);
+        QString outPath = QString("%1/synthetic_%2_%3.wav").arg(outDir, feedbackId, hash);
         if (QFile::exists(outPath)) {
             m_player->setSource(outPath);
             m_player->play();
@@ -312,23 +468,18 @@ void MainWindow::setupUi() {
             return;
         }
         m_requestingTtsSentenceId = -1;
-        m_tts->generateSpeech(text, outPath, m_currentSession.language, m_tts->defaultVoiceForLanguage(m_currentSession.language));
+        m_tts->generateSpeech(text, outPath, lang, voice);
     });
-    m_workspaceStack->addWidget(m_convWorkspace);
+    m_topModeStack->addWidget(m_convWorkspace);
 
-    studioLayout->addWidget(m_workspaceStack, 1);
-
+    studioLayout->addWidget(m_topModeStack, 1);
     m_mainSplitter->addWidget(m_studioWidget);
 
-    // Default splitter proportions (Sidebar: 300px, Studio: 1020px)
-    m_mainSplitter->setSizes({300, 1020});
-
+    m_mainSplitter->setSizes({m_savedSidebarWidth, 1020});
     mainLayout->addWidget(m_mainSplitter);
 
     connect(m_mainSplitter, &QSplitter::splitterMoved, this, [this]() {
-        if (m_flowContainer) {
-            m_flowContainer->updateGeometry();
-        }
+        if (m_flowContainer) m_flowContainer->updateGeometry();
         if (m_topBarWidget) {
             m_topBarWidget->updateGeometry();
             if (m_topBarWidget->parentWidget() && m_topBarWidget->parentWidget()->layout()) {
@@ -338,14 +489,16 @@ void MainWindow::setupUi() {
         m_sessionListWidget->doItemsLayout();
     });
 
-    // Connect core recorder signals
+    // Connect core recorder signals (routed cleanly by capture mode & take ID — Phase 1 & 4!)
     connect(m_recorder, &AudioRecorder::durationChanged, this, &MainWindow::onRecordingDurationChanged);
     connect(m_recorder, &AudioRecorder::levelChanged, m_levelMeter, &AudioLevelMeter::setLevels);
-    connect(m_recorder, &AudioRecorder::recordingFinished, this, &MainWindow::onRecordingFinished);
+    connect(m_recorder, &AudioRecorder::legacyRecordingFinished, this, &MainWindow::onLegacyRecordingFinished);
     connect(m_recorder, &AudioRecorder::liveAudioUpdated, this, [this](const std::vector<float> &liveSamples, qint64 durMs) {
-        m_currentAudioPcm = liveSamples;
-        m_waveformWidget->setLiveAudioData(liveSamples, durMs);
-        m_recordingTimeLabel->setText(formatTime(durMs));
+        if (m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord) {
+            m_currentAudioPcm = liveSamples;
+            m_waveformWidget->setLiveAudioData(liveSamples, durMs);
+            m_recordingTimeLabel->setText(formatTime(durMs));
+        }
     });
 
     // Connect core player signals
@@ -353,12 +506,31 @@ void MainWindow::setupUi() {
     connect(m_player, &AudioPlayer::durationChanged, this, &MainWindow::onPlaybackDurationChanged);
     connect(m_player, &AudioPlayer::playbackStateChanged, this, &MainWindow::onPlaybackStateChanged);
 
-    // Connect Whisper signals
+    // Connect Whisper signals (fenced by takeId + audioRevision — Phase 4!)
     connect(m_whisper, &WhisperEngine::transcriptionStarted, this, &MainWindow::onWhisperStarted);
     connect(m_whisper, &WhisperEngine::progress, this, &MainWindow::onWhisperProgress);
     connect(m_whisper, &WhisperEngine::segmentDiscovered, this, &MainWindow::onWhisperSegmentDiscovered);
-    connect(m_whisper, &WhisperEngine::transcriptionCompleted, this, &MainWindow::onWhisperCompleted);
-    connect(m_whisper, &WhisperEngine::transcriptionFailed, this, &MainWindow::onWhisperFailed);
+    connect(m_whisper, &WhisperEngine::transcriptionCompletedForTake, this,
+            [this](const QString &takeId, int audioRev, const QList<AudioSegment> &segments) {
+        auto *cur = m_currentSession.currentTake();
+        if (!takeId.isEmpty() && (!cur || cur->id != takeId || cur->audioRevision != audioRev)) {
+            m_transcribeBtn->setEnabled(true);
+            m_transcribeProgress->hide();
+            statusBar()->showMessage(tr("Ignored stale Whisper result for another take or audio revision."), 4000);
+            return;
+        }
+        onWhisperCompleted(segments);
+    });
+    connect(m_whisper, &WhisperEngine::transcriptionFailedForTake, this,
+            [this](const QString &takeId, int audioRev, const QString &err) {
+        auto *cur = m_currentSession.currentTake();
+        if (!takeId.isEmpty() && (!cur || cur->id != takeId || cur->audioRevision != audioRev)) {
+            m_transcribeBtn->setEnabled(true);
+            m_transcribeProgress->hide();
+            return;
+        }
+        onWhisperFailed(err);
+    });
 
     // Connect TTS engine signals
     connect(m_tts, &PocketTTSEngine::generationStarted, this, &MainWindow::onTtsStarted);
@@ -449,6 +621,7 @@ void MainWindow::setupSidebar(QWidget *container) {
     m_sessionTitleEdit->setPlaceholderText(tr("Type session title..."));
     connect(m_sessionTitleEdit, &QLineEdit::textEdited, this, [this](const QString &t) {
         m_currentSession.title = t;
+        m_titleDirty = true;
         if (m_topSessionTitleEdit && m_topSessionTitleEdit->text() != t) {
             m_topSessionTitleEdit->setText(t);
         }
@@ -467,37 +640,31 @@ void MainWindow::setupSidebar(QWidget *container) {
 }
 
 void MainWindow::setupTopBar(QWidget *container) {
-    auto *mainLayout = new QVBoxLayout(container);
-    mainLayout->setContentsMargins(0, 0, 0, 0);
-    mainLayout->setSpacing(6);
+    setupRecordToolbar(container);
+}
 
-    // =========================================================================
-    // Line 1: Studio Session & Takes Master Bar
-    // =========================================================================
-    auto *line1Widget = new QWidget(container);
-    auto *line1Layout = new QHBoxLayout(line1Widget);
-    line1Layout->setContentsMargins(0, 0, 0, 0);
-    line1Layout->setSpacing(8);
+void MainWindow::setupSessionHeader(QWidget *container) {
+    auto *lay = new QHBoxLayout(container);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(6);
 
-    // Sidebar toggle button
-    m_sidebarToggleBtn = new QPushButton(line1Widget);
+    m_sidebarToggleBtn = new QPushButton(container);
     m_sidebarToggleBtn->setIcon(QIcon(":/icons/sidebar.svg"));
-    m_sidebarToggleBtn->setToolTip(tr("Toggle Left Sidebar [Ctrl+B]"));
-    m_sidebarToggleBtn->setFixedSize(28, 28);
+    m_sidebarToggleBtn->setToolTip(tr("Toggle Sessions Sidebar [Ctrl+B]"));
+    m_sidebarToggleBtn->setFixedSize(26, 26);
     connect(m_sidebarToggleBtn, &QPushButton::clicked, this, &MainWindow::onSidebarToggle);
-    line1Layout->addWidget(m_sidebarToggleBtn);
+    lay->addWidget(m_sidebarToggleBtn);
 
-    // Prominent full Session Title editor
-    m_topSessionTitleEdit = new QLineEdit(line1Widget);
+    m_topSessionTitleEdit = new QLineEdit(container);
     m_topSessionTitleEdit->setPlaceholderText(tr("Untitled Session"));
     m_topSessionTitleEdit->setStyleSheet(
-        "QLineEdit { background: #161822; border: 1px solid #2b3044; border-radius: 6px; padding: 4px 10px; "
-        "font-size: 13px; font-weight: 700; color: #f8fafc; min-width: 140px; } "
-        "QLineEdit:focus { border-color: #6366f1; background: #1d2130; }"
+        "QLineEdit { background: #161822; border: 1px solid #2b3044; border-radius: 5px; padding: 3px 8px; "
+        "font-size: 13px; font-weight: 700; color: #f8fafc; min-width: 110px; } "
+        "QLineEdit:focus { border-color: #6366f1; }"
     );
-    m_topSessionTitleEdit->setToolTip(tr("Current session name. Click to edit."));
     connect(m_topSessionTitleEdit, &QLineEdit::textEdited, this, [this](const QString &t) {
         m_currentSession.title = t;
+        m_titleDirty = true;
         if (m_sessionTitleEdit && m_sessionTitleEdit->text() != t) {
             m_sessionTitleEdit->setText(t);
         }
@@ -505,180 +672,102 @@ void MainWindow::setupTopBar(QWidget *container) {
         if (row >= 0 && row < m_sessionListWidget->count()) {
             auto *item = m_sessionListWidget->item(row);
             item->setData(Qt::DisplayRole, t.trimmed().isEmpty() ? tr("Untitled Session") : t);
-            item->setToolTip(QString("%1\nCreated: %2\nDuration: %3")
-                .arg(t)
-                .arg(m_currentSession.createdAt.toString("yyyy-MM-dd hh:mm:ss"))
-                .arg(formatTime(m_currentSession.durationMs)));
             m_sessionListWidget->doItemsLayout();
         }
     });
-    line1Layout->addWidget(m_topSessionTitleEdit, 1);
+    lay->addWidget(m_topSessionTitleEdit, 1);
 
-    // Date Badge
-    m_sessionDateBadge = new QLabel(line1Widget);
-    m_sessionDateBadge->setStyleSheet(
-        "background: #181b26; color: #94a3b8; border: 1px solid #282d40; border-radius: 5px; padding: 3px 8px; font-size: 11px;"
-    );
-    line1Layout->addWidget(m_sessionDateBadge);
-
-    // Takes Studio Hub (Moved UP from waveform area)
-    auto *takesCard = new QWidget(line1Widget);
-    takesCard->setStyleSheet(
-        "QWidget#takesCard { background: #181b26; border: 1px solid #2b3248; border-radius: 6px; }"
-    );
-    takesCard->setObjectName("takesCard");
-    auto *takesLay = new QHBoxLayout(takesCard);
-    takesLay->setContentsMargins(6, 2, 6, 2);
-    takesLay->setSpacing(5);
-
-    auto *takesLbl = new QLabel(tr("Take:"), takesCard);
-    takesLbl->setStyleSheet("font-size: 11px; font-weight: 600; color: #818cf8;");
-    takesLay->addWidget(takesLbl);
-
-    m_takeCombo = new QComboBox(takesCard);
-    m_takeCombo->setMinimumWidth(105);
-    m_takeCombo->setMaximumWidth(155);
-    m_takeCombo->setToolTip(tr("Active Take"));
+    // Compact Take switcher (shows stable ID-mapped takes!)
+    m_takeCombo = new QComboBox(container);
+    m_takeCombo->setMinimumWidth(90);
+    m_takeCombo->setMaximumWidth(175);
+    m_takeCombo->setToolTip(tr("Select Take"));
     connect(m_takeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onTakeSelected);
-    takesLay->addWidget(m_takeCombo);
+    lay->addWidget(m_takeCombo);
 
-    m_newTakeBtn = new QPushButton(tr("+ Take"), takesCard);
-    m_newTakeBtn->setIcon(QIcon(":/icons/plus.svg"));
-    m_newTakeBtn->setStyleSheet(
-        "QPushButton { background-color: #059669; color: white; font-weight: 600; padding: 3px 8px; font-size: 11px; border-radius: 4px; } "
-        "QPushButton:hover { background-color: #10b981; }"
-    );
-    m_newTakeBtn->setToolTip(tr("Create a new take for this session"));
-    connect(m_newTakeBtn, &QPushButton::clicked, this, &MainWindow::onNewTakeClicked);
-    takesLay->addWidget(m_newTakeBtn);
+    // Shared [Record | Conversation] workspace switcher — NEVER clipped at 900x600 or 1320x880 (R7)!
+    auto *modePill = new QWidget(container);
+    modePill->setObjectName("modePill");
+    modePill->setStyleSheet("QWidget#modePill { background: #181b26; border: 1px solid #2b3248; border-radius: 6px; }");
+    auto *mpLay = new QHBoxLayout(modePill);
+    mpLay->setContentsMargins(2, 2, 2, 2);
+    mpLay->setSpacing(2);
 
-    m_deleteTakeBtn = new QPushButton(takesCard);
-    m_deleteTakeBtn->setIcon(QIcon(":/icons/trash-2.svg"));
-    m_deleteTakeBtn->setToolTip(tr("Delete current take"));
-    m_deleteTakeBtn->setFixedSize(26, 24);
-    connect(m_deleteTakeBtn, &QPushButton::clicked, this, &MainWindow::onDeleteTakeClicked);
-    takesLay->addWidget(m_deleteTakeBtn);
+    m_recordModeBtn = new QPushButton(tr("Record"), modePill);
+    m_recordModeBtn->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    m_recordModeBtn->setMinimumWidth(m_recordModeBtn->fontMetrics().horizontalAdvance(tr("Record")) + 20);
+    connect(m_recordModeBtn, &QPushButton::clicked, this, &MainWindow::onSwitchToRecordMode);
+    mpLay->addWidget(m_recordModeBtn);
 
-    m_sessionTakeBadge = new QLabel(takesCard);
-    m_sessionTakeBadge->setStyleSheet(
-        "background: #232738; color: #a5b4fc; border: 1px solid #373e59; border-radius: 4px; padding: 2px 6px; font-size: 11px; font-weight: 600;"
-    );
-    takesLay->addWidget(m_sessionTakeBadge);
-    line1Layout->addWidget(takesCard);
-
-    // Layout Switchers Pill
-    auto *layoutCard = new QWidget(line1Widget);
-    layoutCard->setStyleSheet("QWidget#layoutCard { background: #181b26; border: 1px solid #2b3248; border-radius: 6px; }");
-    layoutCard->setObjectName("layoutCard");
-    auto *layoutLay = new QHBoxLayout(layoutCard);
-    layoutLay->setContentsMargins(5, 2, 5, 2);
-    layoutLay->setSpacing(3);
-
-    auto *layoutLbl = new QLabel(tr("View:"), layoutCard);
-    layoutLbl->setStyleSheet("font-size: 11px; color: #94a3b8;");
-    layoutLay->addWidget(layoutLbl);
-
-    m_layoutSplitVBtn = new QPushButton(layoutCard);
-    m_layoutSplitVBtn->setIcon(QIcon(":/icons/layout-split-v.svg"));
-    m_layoutSplitVBtn->setToolTip(tr("Stacked View (Notes top, Transcript bottom)"));
-    m_layoutSplitVBtn->setFixedSize(26, 24);
-    connect(m_layoutSplitVBtn, &QPushButton::clicked, this, [this]() {
-        setWorkspaceLayout(WorkspaceLayout::StackedSplit);
-    });
-    layoutLay->addWidget(m_layoutSplitVBtn);
-
-    m_layoutSplitHBtn = new QPushButton(layoutCard);
-    m_layoutSplitHBtn->setIcon(QIcon(":/icons/layout-split-h.svg"));
-    m_layoutSplitHBtn->setToolTip(tr("Side-by-Side View (Notes left, Transcript right)"));
-    m_layoutSplitHBtn->setFixedSize(26, 24);
-    connect(m_layoutSplitHBtn, &QPushButton::clicked, this, [this]() {
-        setWorkspaceLayout(WorkspaceLayout::SideSplit);
-    });
-    layoutLay->addWidget(m_layoutSplitHBtn);
-
-    m_layoutTabsBtn = new QPushButton(layoutCard);
-    m_layoutTabsBtn->setIcon(QIcon(":/icons/layout-tabs.svg"));
-    m_layoutTabsBtn->setToolTip(tr("Tabs View (Notes, Sentences, TTS Studio, Models)"));
-    m_layoutTabsBtn->setFixedSize(26, 24);
-    connect(m_layoutTabsBtn, &QPushButton::clicked, this, [this]() {
-        setWorkspaceLayout(WorkspaceLayout::Tabbed);
-    });
-    layoutLay->addWidget(m_layoutTabsBtn);
-    line1Layout->addWidget(layoutCard);
-
-    // Studio Tools Pill
-    auto *toolsCard = new QWidget(line1Widget);
-    toolsCard->setStyleSheet("QWidget#toolsCard { background: #181b26; border: 1px solid #2b3248; border-radius: 6px; }");
-    toolsCard->setObjectName("toolsCard");
-    auto *toolsLay = new QHBoxLayout(toolsCard);
-    toolsLay->setContentsMargins(5, 2, 5, 2);
-    toolsLay->setSpacing(4);
-
-    m_manageModelsBtn = new QPushButton(tr("Models"), toolsCard);
-    m_manageModelsBtn->setIcon(QIcon(":/icons/cpu.svg"));
-    m_manageModelsBtn->setToolTip(tr("Open Whisper Models Manager (Download presets, import & delete models)"));
-    m_manageModelsBtn->setStyleSheet("padding: 3px 8px; font-size: 11px; min-height: 24px;");
-    connect(m_manageModelsBtn, &QPushButton::clicked, this, &MainWindow::onOpenModelManager);
-    toolsLay->addWidget(m_manageModelsBtn);
-
-    m_configBtn = new QPushButton(tr("Config"), toolsCard);
-    m_configBtn->setIcon(QIcon(":/icons/settings.svg"));
-    m_configBtn->setToolTip(tr("Configure Whisper STT, Pocket TTS, threads & dock position"));
-    m_configBtn->setStyleSheet("padding: 3px 8px; font-size: 11px; min-height: 24px;");
-    connect(m_configBtn, &QPushButton::clicked, this, &MainWindow::onOpenConfigDialog);
-    toolsLay->addWidget(m_configBtn);
-
-    m_ttsStudioBtn = new QPushButton(tr("TTS"), toolsCard);
-    m_ttsStudioBtn->setIcon(QIcon(":/icons/volume.svg"));
-    m_ttsStudioBtn->setToolTip(tr("Open Pocket TTS Speech Synthesis Studio"));
-    m_ttsStudioBtn->setStyleSheet("padding: 3px 8px; font-size: 11px; min-height: 24px;");
-    connect(m_ttsStudioBtn, &QPushButton::clicked, this, &MainWindow::onOpenTtsStudio);
-    toolsLay->addWidget(m_ttsStudioBtn);
-
-    m_conversationModeBtn = new QPushButton(tr("Conversation"), toolsCard);
-    m_conversationModeBtn->setToolTip(tr("Open V2 Conversation mode (Chat / Audio / Split, offline-first, budget controls)"));
-    m_conversationModeBtn->setStyleSheet("background-color: #0f766e; color: white; font-weight: 700; padding: 3px 10px; font-size: 11px; min-height: 24px; border-radius: 4px;");
+    m_conversationModeBtn = new QPushButton(tr("Conversation"), modePill);
+    m_conversationModeBtn->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    m_conversationModeBtn->setMinimumWidth(m_conversationModeBtn->fontMetrics().horizontalAdvance(tr("Conversation")) + 22);
     connect(m_conversationModeBtn, &QPushButton::clicked, this, &MainWindow::onOpenConversationMode);
-    toolsLay->addWidget(m_conversationModeBtn);
+    mpLay->addWidget(m_conversationModeBtn);
 
-    line1Layout->addWidget(toolsCard);
+    lay->addWidget(modePill);
 
-    mainLayout->addWidget(line1Widget);
+    m_configBtn = new QPushButton(tr("Settings"), container);
+    m_configBtn->setIcon(QIcon(":/icons/settings.svg"));
+    m_configBtn->setStyleSheet("padding: 3px 9px; font-size: 11px; min-height: 24px;");
+    m_configBtn->setMinimumWidth(m_configBtn->fontMetrics().horizontalAdvance(tr("Settings")) + 34);
+    connect(m_configBtn, &QPushButton::clicked, this, &MainWindow::onOpenConfigDialog);
+    lay->addWidget(m_configBtn);
 
-    // =========================================================================
-    // Line 2: Audio Recording & AI Transcription Studio Console (FlowLayout)
-    // Consists of 2 unified, unbreakable studio consoles:
-    // 1) Audio Recording Transport Console
-    // 2) Whisper AI Transcription Console (Model + Language + Transcribe Button locked together)
-    // Fits side-by-side on Line 2 in normal/fullscreen (2 lines total),
-    // and wraps cleanly as whole cards into Line 3 only if the window is very narrow.
-    // =========================================================================
+    auto *helpBtn = new QPushButton(tr("Tools"), container);
+    helpBtn->setStyleSheet("padding: 3px 8px; font-size: 11px; min-height: 24px;");
+    auto *helpMenu = new QMenu(helpBtn);
+    helpMenu->addAction(tr("Whisper Models Manager…"), this, &MainWindow::onOpenModelManager);
+    helpMenu->addAction(tr("Pocket TTS Studio"), this, &MainWindow::onOpenTtsStudio);
+    helpMenu->addAction(tr("Import Archive…"), this, &MainWindow::onImportConversationArchive);
+    helpMenu->addSeparator();
+    helpMenu->addAction(tr("Try 60s Offline Demo (sample session)"), this, &MainWindow::onLoadOfflineDemo);
+    helpBtn->setMenu(helpMenu);
+    lay->addWidget(helpBtn);
+
+    // Hidden legacy badges retained safely as labels updated by existing slots
+    m_sessionDateBadge = new QLabel(container);
+    m_sessionDateBadge->hide();
+    m_sessionTakeBadge = new QLabel(container);
+    m_sessionTakeBadge->hide();
+}
+
+void MainWindow::updateModeToggleStyles() {
+    const bool inConv = (m_currentLayout == WorkspaceLayout::Conversation);
+    if (m_recordModeBtn) {
+        m_recordModeBtn->setStyleSheet(!inConv
+            ? "background-color: #4f46e5; color: white; font-weight: 700; padding: 3px 10px; font-size: 11px; border-radius: 4px; border: none;"
+            : "background-color: transparent; color: #94a3b8; font-weight: 600; padding: 3px 10px; font-size: 11px; border-radius: 4px; border: none;");
+    }
+    if (m_conversationModeBtn) {
+        m_conversationModeBtn->setStyleSheet(inConv
+            ? "background-color: #34d399; color: #052e16; font-weight: 800; padding: 3px 10px; font-size: 11px; border-radius: 4px; border: none;"
+            : "background-color: transparent; color: #94a3b8; font-weight: 600; padding: 3px 10px; font-size: 11px; border-radius: 4px; border: none;");
+    }
+}
+
+void MainWindow::setupRecordToolbar(QWidget *container) {
+    auto *mainLayout = new QVBoxLayout(container);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+    mainLayout->setSpacing(4);
+
+    // Compact Record-only console (NEVER visible in Conversation workspace — Phase 5!)
     m_flowContainer = new QWidget(container);
     m_flowContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     m_flowContainer->installEventFilter(this);
-    auto *flowLayout = new FlowLayout(m_flowContainer, 0, 8, 6);
+    auto *flowLayout = new FlowLayout(m_flowContainer, 0, 6, 4);
 
-    // -------------------------------------------------------------------------
-    // Card 1: Audio Recording Transport Console
-    // -------------------------------------------------------------------------
     auto *recordCard = new QWidget(m_flowContainer);
-    recordCard->setStyleSheet(
-        "QWidget#recordCard { background: #161924; border: 1px solid #293046; border-radius: 7px; }"
-    );
     recordCard->setObjectName("recordCard");
+    recordCard->setStyleSheet("QWidget#recordCard { background: #161924; border: 1px solid #293046; border-radius: 7px; }");
     auto *recLay = new QHBoxLayout(recordCard);
-    recLay->setContentsMargins(8, 4, 8, 4);
-    recLay->setSpacing(6);
-
-    // Audio Input device
-    auto *inputLbl = new QLabel(tr("Input:"), recordCard);
-    inputLbl->setStyleSheet("font-size: 11px; color: #94a3b8; font-weight: 500;");
-    recLay->addWidget(inputLbl);
+    recLay->setContentsMargins(6, 3, 6, 3);
+    recLay->setSpacing(5);
 
     m_inputDeviceCombo = new QComboBox(recordCard);
-    m_inputDeviceCombo->setMinimumWidth(95);
-    m_inputDeviceCombo->setMaximumWidth(145);
+    m_inputDeviceCombo->setMinimumWidth(90);
+    m_inputDeviceCombo->setMaximumWidth(150);
     connect(m_inputDeviceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onAudioInputDeviceChanged);
     recLay->addWidget(m_inputDeviceCombo);
@@ -686,144 +775,141 @@ void MainWindow::setupTopBar(QWidget *container) {
     auto *refreshDevBtn = new QPushButton(recordCard);
     refreshDevBtn->setIcon(QIcon(":/icons/refresh-cw.svg"));
     refreshDevBtn->setToolTip(tr("Refresh Audio Devices"));
-    refreshDevBtn->setFixedSize(26, 26);
+    refreshDevBtn->setFixedSize(24, 24);
     connect(refreshDevBtn, &QPushButton::clicked, this, &MainWindow::refreshAudioDevices);
     recLay->addWidget(refreshDevBtn);
 
-    // Divider
-    auto *sep1 = new QFrame(recordCard);
-    sep1->setFrameShape(QFrame::VLine);
-    sep1->setFrameShadow(QFrame::Sunken);
-    sep1->setStyleSheet("color: #2b3348;");
-    recLay->addWidget(sep1);
+    m_levelMeter = new AudioLevelMeter(recordCard);
+    m_levelMeter->setFixedWidth(40);
+    m_levelMeter->setFixedHeight(16);
+    recLay->addWidget(m_levelMeter);
 
-    // Transport buttons
+    // Phase 4: Single Transcription menu in Record!
+    auto *trLbl = new QLabel(tr("Transcription:"), recordCard);
+    trLbl->setStyleSheet("font-size: 11px; color: #94a3b8;");
+    recLay->addWidget(trLbl);
+
+    m_recordTransModeCombo = new QComboBox(recordCard);
+    m_recordTransModeCombo->addItem(tr("Whisper · local after recording"), static_cast<int>(OratoV2::RecordTranscriptionMode::WhisperLocal));
+    m_recordTransModeCombo->addItem(tr("Soniox · live cloud"), static_cast<int>(OratoV2::RecordTranscriptionMode::SonioxLive));
+    m_recordTransModeCombo->addItem(tr("OpenRouter · cloud after recording"), static_cast<int>(OratoV2::RecordTranscriptionMode::OpenRouterStt));
+    m_recordTransModeCombo->addItem(tr("Off"), static_cast<int>(OratoV2::RecordTranscriptionMode::Off));
+    int recIdx = m_recordTransModeCombo->findData(static_cast<int>(m_prefs.recordTranscriptionMode));
+    if (recIdx >= 0) m_recordTransModeCombo->setCurrentIndex(recIdx);
+    connect(m_recordTransModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        m_prefs.recordTranscriptionMode = static_cast<OratoV2::RecordTranscriptionMode>(m_recordTransModeCombo->currentData().toInt());
+        OratoV2::AppSettingsStore::save(m_prefs, m_prefsOverridePath);
+        updateRecordTranscriptionUi();
+    });
+    recLay->addWidget(m_recordTransModeCombo);
+
     m_recordBtn = new QPushButton(tr("Record"), recordCard);
     m_recordBtn->setIcon(QIcon(":/icons/record.svg"));
-    m_recordBtn->setStyleSheet(
-        "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #dc2626, stop:1 #b91c1c); "
-        "color: white; font-weight: 700; font-size: 11px; padding: 4px 10px; min-height: 24px; border-radius: 4px; } "
-        "QPushButton:hover { background: #ef4444; }"
-    );
-    m_recordBtn->setToolTip(tr("Record a fresh take (replaces previous audio)"));
+    m_recordBtn->setStyleSheet("QPushButton { background: #dc2626; color: white; font-weight: 700; font-size: 11px; padding: 3px 11px; min-height: 24px; border-radius: 4px; } QPushButton:hover { background: #ef4444; }");
     connect(m_recordBtn, &QPushButton::clicked, this, &MainWindow::onRecordToggle);
     recLay->addWidget(m_recordBtn);
 
     m_recordAppendBtn = new QPushButton(tr("Append"), recordCard);
     m_recordAppendBtn->setIcon(QIcon(":/icons/mic-plus.svg"));
-    m_recordAppendBtn->setStyleSheet(
-        "QPushButton { background: #991b1b; color: white; font-weight: 600; font-size: 11px; padding: 4px 8px; min-height: 24px; border-radius: 4px; } "
-        "QPushButton:hover { background: #b91c1c; }"
-    );
-    m_recordAppendBtn->setToolTip(tr("Record additional sentences/paragraphs to existing session audio"));
+    m_recordAppendBtn->setStyleSheet("QPushButton { background: #991b1b; color: white; font-weight: 600; font-size: 11px; padding: 3px 8px; min-height: 24px; border-radius: 4px; }");
     connect(m_recordAppendBtn, &QPushButton::clicked, this, &MainWindow::onRecordAppendToggle);
     recLay->addWidget(m_recordAppendBtn);
-
-    m_retakeBtn = new QPushButton(tr("Retake"), recordCard);
-    m_retakeBtn->setIcon(QIcon(":/icons/rotate-ccw.svg"));
-    m_retakeBtn->setText(tr("Retake"));
-    m_retakeBtn->setStyleSheet(
-        "QPushButton { background: #1f2433; color: #cbd5e1; border: 1px solid #333c54; padding: 4px 8px; font-size: 11px; min-height: 24px; border-radius: 4px; } "
-        "QPushButton:hover { background: #282f44; color: white; }"
-    );
-    m_retakeBtn->setToolTip(tr("Clear existing recording and prepare for a fresh take"));
-    connect(m_retakeBtn, &QPushButton::clicked, this, &MainWindow::onRetake);
-    recLay->addWidget(m_retakeBtn);
 
     m_pauseBtn = new QPushButton(recordCard);
     m_pauseBtn->setIcon(QIcon(":/icons/pause.svg"));
     m_pauseBtn->setToolTip(tr("Pause / Resume recording"));
     m_pauseBtn->setEnabled(false);
-    m_pauseBtn->setFixedSize(26, 26);
+    m_pauseBtn->setFixedSize(24, 24);
     connect(m_pauseBtn, &QPushButton::clicked, this, &MainWindow::onPauseToggle);
     recLay->addWidget(m_pauseBtn);
 
-    // Divider
-    auto *sep2 = new QFrame(recordCard);
-    sep2->setFrameShape(QFrame::VLine);
-    sep2->setFrameShadow(QFrame::Sunken);
-    sep2->setStyleSheet("color: #2b3348;");
-    recLay->addWidget(sep2);
+    m_recordStopCloudBtn = new QPushButton(tr("Stop cloud"), recordCard);
+    m_recordStopCloudBtn->setStyleSheet("background: #b45309; color: white; font-weight: 700; font-size: 11px; padding: 3px 8px; border-radius: 4px;");
+    m_recordStopCloudBtn->setToolTip(tr("Stop Soniox live upload immediately while keeping local recording running."));
+    m_recordStopCloudBtn->hide();
+    connect(m_recordStopCloudBtn, &QPushButton::clicked, this, [this]() { stopRecordSonioxNow(QStringLiteral("user_stop_cloud")); });
+    recLay->addWidget(m_recordStopCloudBtn);
 
-    // Time Clock
     m_recordingTimeLabel = new QLabel("00:00.0", recordCard);
-    m_recordingTimeLabel->setStyleSheet(
-        "background: #1c1114; border: 1px solid #7f1d1d; border-radius: 4px; padding: 2px 7px; "
-        "font-family: monospace; font-size: 12px; font-weight: bold; color: #f87171; min-width: 52px; text-align: center;"
-    );
+    m_recordingTimeLabel->setStyleSheet("background: #1c1114; border: 1px solid #7f1d1d; border-radius: 4px; padding: 2px 6px; font-family: monospace; font-size: 11px; font-weight: bold; color: #f87171;");
     recLay->addWidget(m_recordingTimeLabel);
 
-    // Audio VU Level Meter
-    m_levelMeter = new AudioLevelMeter(recordCard);
-    m_levelMeter->setFixedWidth(42);
-    m_levelMeter->setFixedHeight(18);
-    recLay->addWidget(m_levelMeter);
+    m_newTakeBtn = new QPushButton(tr("+ Take"), recordCard);
+    m_newTakeBtn->setIcon(QIcon(":/icons/plus.svg"));
+    m_newTakeBtn->setStyleSheet("padding: 3px 7px; font-size: 11px; min-height: 22px;");
+    connect(m_newTakeBtn, &QPushButton::clicked, this, &MainWindow::onNewTakeClicked);
+    recLay->addWidget(m_newTakeBtn);
 
-    // Mic Gain Boost
-    auto *gainLbl = new QLabel(tr("Gain:"), recordCard);
-    gainLbl->setStyleSheet("font-size: 11px; color: #94a3b8;");
-    recLay->addWidget(gainLbl);
+    m_deleteTakeBtn = new QPushButton(recordCard);
+    m_deleteTakeBtn->setIcon(QIcon(":/icons/trash-2.svg"));
+    m_deleteTakeBtn->setToolTip(tr("Delete current take"));
+    m_deleteTakeBtn->setFixedSize(24, 24);
+    connect(m_deleteTakeBtn, &QPushButton::clicked, this, &MainWindow::onDeleteTakeClicked);
+    recLay->addWidget(m_deleteTakeBtn);
 
+    // Secondary recording options tucked neatly into a labeled menu!
+    auto *moreRecBtn = new QPushButton(tr("More…"), recordCard);
+    moreRecBtn->setStyleSheet("padding: 3px 7px; font-size: 11px;");
+    auto *moreRecMenu = new QMenu(moreRecBtn);
+    moreRecMenu->addAction(tr("Replace current take (Retake)…"), this, &MainWindow::onRetake);
+    moreRecMenu->addAction(tr("Manage Whisper models…"), this, &MainWindow::onOpenModelManager);
+    moreRecBtn->setMenu(moreRecMenu);
+    recLay->addWidget(moreRecBtn);
+
+    m_retakeBtn = new QPushButton(recordCard);
+    m_retakeBtn->hide();
     m_micGainSlider = new QSlider(Qt::Horizontal, recordCard);
     m_micGainSlider->setRange(10, 40);
     m_micGainSlider->setValue(static_cast<int>(m_recorder->inputGain() * 10.0f));
-    m_micGainSlider->setFixedWidth(42);
-    m_micGainSlider->setToolTip(tr("Microphone input boost (1.0x - 4.0x)"));
+    m_micGainSlider->hide();
     m_gainValueLabel = new QLabel(QString("%1x").arg(m_recorder->inputGain(), 0, 'f', 1), recordCard);
-    m_gainValueLabel->setStyleSheet("font-family: monospace; font-size: 11px; color: #a5b4fc; font-weight: 600;");
-    connect(m_micGainSlider, &QSlider::valueChanged, this, [this](int val) {
-        float gain = val / 10.0f;
-        m_recorder->setInputGain(gain);
-        m_gainValueLabel->setText(QString("%1x").arg(gain, 0, 'f', 1));
-    });
-    recLay->addWidget(m_micGainSlider);
-    recLay->addWidget(m_gainValueLabel);
+    m_gainValueLabel->hide();
 
     flowLayout->addWidget(recordCard);
 
-    // -------------------------------------------------------------------------
-    // Card 2: Whisper AI Transcription Studio Console (COMPLETELY UNIFIED)
-    // -------------------------------------------------------------------------
+    // Whisper + Layout compact card
     auto *transCard = new QWidget(m_flowContainer);
-    transCard->setStyleSheet(
-        "QWidget#transCard { background: #171a2a; border: 1px solid #3730a3; border-radius: 7px; }"
-    );
     transCard->setObjectName("transCard");
+    transCard->setStyleSheet("QWidget#transCard { background: #171a2a; border: 1px solid #3730a3; border-radius: 7px; }");
     auto *transLay = new QHBoxLayout(transCard);
-    transLay->setContentsMargins(8, 4, 8, 4);
-    transLay->setSpacing(6);
-
-    auto *aiTitleLbl = new QLabel(tr("AI Transcribe"), transCard);
-    aiTitleLbl->setStyleSheet("font-size: 11px; font-weight: 700; color: #a5b4fc; letter-spacing: 0.5px;");
-    transLay->addWidget(aiTitleLbl);
-
-    auto *sepTrans = new QFrame(transCard);
-    sepTrans->setFrameShape(QFrame::VLine);
-    sepTrans->setFrameShadow(QFrame::Sunken);
-    sepTrans->setStyleSheet("color: #3730a3;");
-    transLay->addWidget(sepTrans);
-
-    auto *modelLbl = new QLabel(tr("Model:"), transCard);
-    modelLbl->setStyleSheet("font-size: 11px; color: #94a3b8;");
-    transLay->addWidget(modelLbl);
+    transLay->setContentsMargins(6, 3, 6, 3);
+    transLay->setSpacing(5);
 
     m_modelCombo = new QComboBox(transCard);
-    m_modelCombo->setMinimumWidth(110);
-    m_modelCombo->setMaximumWidth(160);
+    m_modelCombo->setMinimumWidth(100);
+    m_modelCombo->setMaximumWidth(155);
     connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onModelSelectionChanged);
     transLay->addWidget(m_modelCombo);
 
+    m_openRouterSttModelCombo = new QComboBox(transCard);
+    m_openRouterSttModelCombo->setEditable(true);
+    m_openRouterSttModelCombo->setMinimumWidth(150);
+    m_openRouterSttModelCombo->setMaximumWidth(230);
+    m_openRouterSttModelCombo->setToolTip(tr("OpenRouter Speech-to-Text model slug (e.g. openai/whisper-large-v3-turbo or qwen/qwen3-asr-1.7b)"));
+    for (const auto &slug : OratoV2::OpenRouterSttClient::presetModels()) {
+        m_openRouterSttModelCombo->addItem(slug, slug);
+    }
+    if (!m_prefs.openRouterSttModel.trimmed().isEmpty() &&
+        m_openRouterSttModelCombo->findText(m_prefs.openRouterSttModel.trimmed()) < 0) {
+        m_openRouterSttModelCombo->addItem(m_prefs.openRouterSttModel.trimmed(), m_prefs.openRouterSttModel.trimmed());
+    }
+    m_openRouterSttModelCombo->setCurrentText(m_prefs.openRouterSttModel);
+    connect(m_openRouterSttModelCombo, &QComboBox::currentTextChanged, this, [this](const QString &txt) {
+        const QString clean = txt.trimmed();
+        if (!clean.isEmpty() && clean != m_prefs.openRouterSttModel) {
+            m_prefs.openRouterSttModel = clean;
+            OratoV2::AppSettingsStore::save(m_prefs, m_prefsOverridePath);
+        }
+    });
+    transLay->addWidget(m_openRouterSttModelCombo);
+
     m_addModelBtn = new QPushButton(transCard);
     m_addModelBtn->setIcon(QIcon(":/icons/folder-plus.svg"));
     m_addModelBtn->setToolTip(tr("Import Local Whisper Model (.bin / .gguf)"));
-    m_addModelBtn->setFixedSize(26, 26);
+    m_addModelBtn->setFixedSize(24, 24);
     connect(m_addModelBtn, &QPushButton::clicked, this, &MainWindow::onAddCustomModelClicked);
     transLay->addWidget(m_addModelBtn);
-
-    auto *langLbl = new QLabel(tr("Lang:"), transCard);
-    langLbl->setStyleSheet("font-size: 11px; color: #94a3b8;");
-    transLay->addWidget(langLbl);
 
     m_languageCombo = new QComboBox(transCard);
     m_languageCombo->addItem("German (de)", "de");
@@ -832,43 +918,69 @@ void MainWindow::setupTopBar(QWidget *container) {
     m_languageCombo->addItem("French (fr)", "fr");
     m_languageCombo->addItem("Spanish (es)", "es");
     m_languageCombo->addItem("Italian (it)", "it");
-    m_languageCombo->setMinimumWidth(85);
+    m_languageCombo->addItem("Portuguese (pt)", "pt");
+    m_languageCombo->addItem("Vietnamese (vi)", "vi");
+    int langIdx = m_languageCombo->findData(m_prefs.defaultLanguage);
+    if (langIdx >= 0) m_languageCombo->setCurrentIndex(langIdx);
+    m_languageCombo->setMinimumWidth(82);
     m_languageCombo->setMaximumWidth(120);
     connect(m_languageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int idx) {
         QString lang = m_languageCombo->itemData(idx).toString();
         m_currentSession.language = lang;
         m_whisper->setLanguage(lang);
+        m_prefs.defaultLanguage = lang;
     });
     transLay->addWidget(m_languageCombo);
 
     m_transcribeBtn = new QPushButton(tr("Transcribe"), transCard);
     m_transcribeBtn->setIcon(QIcon(":/icons/zap.svg"));
-    m_transcribeBtn->setStyleSheet(
-        "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #4f46e5); "
-        "color: white; font-weight: 700; font-size: 11px; padding: 4px 14px; min-height: 24px; border-radius: 4px; } "
-        "QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #818cf8, stop:1 #6366f1); }"
-    );
-    m_transcribeBtn->setToolTip(tr("Start AI transcription with Whisper"));
+    m_transcribeBtn->setStyleSheet("QPushButton { background: #4f46e5; color: white; font-weight: 700; font-size: 11px; padding: 3px 10px; min-height: 24px; border-radius: 4px; }");
     connect(m_transcribeBtn, &QPushButton::clicked, this, &MainWindow::onTranscribeClicked);
     transLay->addWidget(m_transcribeBtn);
 
-    flowLayout->addWidget(transCard);
+    m_layoutSplitVBtn = new QPushButton(transCard);
+    m_layoutSplitVBtn->setIcon(QIcon(":/icons/layout-split-v.svg"));
+    m_layoutSplitVBtn->setToolTip(tr("Stacked View"));
+    m_layoutSplitVBtn->setFixedSize(24, 24);
+    connect(m_layoutSplitVBtn, &QPushButton::clicked, this, [this]() { setWorkspaceLayout(WorkspaceLayout::StackedSplit); });
+    transLay->addWidget(m_layoutSplitVBtn);
 
+    m_layoutSplitHBtn = new QPushButton(transCard);
+    m_layoutSplitHBtn->setIcon(QIcon(":/icons/layout-split-h.svg"));
+    m_layoutSplitHBtn->setToolTip(tr("Side-by-Side View"));
+    m_layoutSplitHBtn->setFixedSize(24, 24);
+    connect(m_layoutSplitHBtn, &QPushButton::clicked, this, [this]() { setWorkspaceLayout(WorkspaceLayout::SideSplit); });
+    transLay->addWidget(m_layoutSplitHBtn);
+
+    m_layoutTabsBtn = new QPushButton(transCard);
+    m_layoutTabsBtn->setIcon(QIcon(":/icons/layout-tabs.svg"));
+    m_layoutTabsBtn->setToolTip(tr("Tabs View"));
+    m_layoutTabsBtn->setFixedSize(24, 24);
+    connect(m_layoutTabsBtn, &QPushButton::clicked, this, [this]() { setWorkspaceLayout(WorkspaceLayout::Tabbed); });
+    transLay->addWidget(m_layoutTabsBtn);
+
+    updateRecordTranscriptionUi();
+
+    flowLayout->addWidget(transCard);
     mainLayout->addWidget(m_flowContainer);
 
-    // Transcribe Progress Bar
+    m_recordCloudStatusLabel = new QLabel(container);
+    m_recordCloudStatusLabel->setStyleSheet("color: #5eead4; font-size: 11px; padding: 1px 4px;");
+    m_recordCloudStatusLabel->hide();
+    mainLayout->addWidget(m_recordCloudStatusLabel);
+
     m_transcribeProgress = new QProgressBar(container);
     m_transcribeProgress->setRange(0, 100);
     m_transcribeProgress->setValue(0);
     m_transcribeProgress->setFixedHeight(3);
     m_transcribeProgress->setTextVisible(false);
-    m_transcribeProgress->setStyleSheet(
-        "QProgressBar { background: #1a1c23; border: none; border-radius: 1px; }"
-        "QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #818cf8, stop:1 #34d399); border-radius: 1px; }"
-    );
     m_transcribeProgress->hide();
     mainLayout->addWidget(m_transcribeProgress);
+
+    // Unused pointers preserved cleanly
+    m_manageModelsBtn = nullptr;
+    m_ttsStudioBtn = nullptr;
 }
 
 void MainWindow::setupWaveformArea(QWidget *container) {
@@ -1416,6 +1528,8 @@ void MainWindow::onSidebarToggle() {
 
 void MainWindow::onToggleSidebarDockSide() {
     m_sidebarOnRight = !m_sidebarOnRight;
+    m_prefs.sidebarOnRight = m_sidebarOnRight;
+    OratoV2::AppSettingsStore::save(m_prefs, m_prefsOverridePath);
 
     QList<int> currentSizes = m_mainSplitter->sizes();
     int sideWidth = (currentSizes.size() > 1) ? (m_sidebarOnRight ? currentSizes[0] : currentSizes[1]) : 280;
@@ -1447,20 +1561,39 @@ void MainWindow::onOpenModelManager() {
 }
 
 void MainWindow::onOpenConfigDialog() {
-    ConfigDialog dlg(m_whisper, m_modelManager, m_tts, m_player, m_sidebarOnRight, this, m_convController);
+    ConfigDialog dlg(m_whisper, m_modelManager, m_tts, m_player, m_sidebarOnRight, this, m_convController, m_prefs);
+    connect(&dlg, &ConfigDialog::preferencesApplied, this, [this](const OratoV2::AppPreferences &p) {
+        applyThemeAndPreferences(p);
+        OratoV2::AppSettingsStore::save(p, m_prefsOverridePath);
+        refreshModelList();
+    });
     connect(&dlg, &ConfigDialog::sidebarDockSideChanged, this, [this](bool onRight) {
         if (onRight != m_sidebarOnRight) {
             onToggleSidebarDockSide();
         }
     });
     connect(&dlg, &ConfigDialog::openModelManagerRequested, this, &MainWindow::onOpenModelManager);
+    connect(&dlg, &ConfigDialog::testSpeakerRequested, this, [this]() {
+        if (m_convController && m_convController->liveVoiceOutput()) {
+            QString err;
+            if (!m_convController->liveVoiceOutput()->playLocalTestTone(&err)) {
+                QMessageBox::warning(this, tr("Speaker Test Failed"), err);
+            } else {
+                statusBar()->showMessage(tr("Playing local test tone ($0)."), 2500);
+            }
+        }
+    });
     if (dlg.exec() == QDialog::Accepted) {
-        refreshModelList();
+        if (m_convWorkspace) m_convWorkspace->refreshSetupSummary();
         statusBar()->showMessage(tr("Configuration applied successfully."), 3000);
     }
 }
 
 void MainWindow::onOpenTtsStudio() {
+    if (m_currentLayout == WorkspaceLayout::Conversation) {
+        onSwitchToRecordMode();
+        if (m_currentLayout == WorkspaceLayout::Conversation) return;
+    }
     setWorkspaceLayout(WorkspaceLayout::Tabbed);
     for (int i = 0; i < m_tabWidget->count(); ++i) {
         if (m_tabWidget->tabText(i).contains("TTS", Qt::CaseInsensitive)) {
@@ -1473,22 +1606,29 @@ void MainWindow::onOpenTtsStudio() {
 void MainWindow::setWorkspaceLayout(WorkspaceLayout layout) {
     m_currentLayout = layout;
 
-    m_layoutSplitVBtn->setStyleSheet(layout == WorkspaceLayout::StackedSplit
-        ? "background-color: #4f46e5; border-color: #818cf8;" : "");
-    m_layoutSplitHBtn->setStyleSheet(layout == WorkspaceLayout::SideSplit
-        ? "background-color: #4f46e5; border-color: #818cf8;" : "");
-    m_layoutTabsBtn->setStyleSheet(layout == WorkspaceLayout::Tabbed
-        ? "background-color: #4f46e5; border-color: #818cf8;" : "");
-    if (m_conversationModeBtn) {
-        m_conversationModeBtn->setStyleSheet(layout == WorkspaceLayout::Conversation
-            ? "background-color: #34d399; color: #052e16; font-weight: 800; padding: 3px 10px; font-size: 11px; min-height: 24px; border-radius: 4px;"
-            : "background-color: #0f766e; color: white; font-weight: 700; padding: 3px 10px; font-size: 11px; min-height: 24px; border-radius: 4px;");
+    if (m_layoutSplitVBtn) {
+        m_layoutSplitVBtn->setStyleSheet(layout == WorkspaceLayout::StackedSplit
+            ? "background-color: #4f46e5; border-color: #818cf8;" : "");
+    }
+    if (m_layoutSplitHBtn) {
+        m_layoutSplitHBtn->setStyleSheet(layout == WorkspaceLayout::SideSplit
+            ? "background-color: #4f46e5; border-color: #818cf8;" : "");
+    }
+    if (m_layoutTabsBtn) {
+        m_layoutTabsBtn->setStyleSheet(layout == WorkspaceLayout::Tabbed
+            ? "background-color: #4f46e5; border-color: #818cf8;" : "");
+    }
+    updateModeToggleStyles();
+
+    if (layout == WorkspaceLayout::Conversation) {
+        if (m_topModeStack) m_topModeStack->setCurrentIndex(1);
+        if (width() < 960 && m_sidebarWidget && m_sidebarWidget->isVisible()) {
+            m_sidebarWidget->setVisible(false);
+        }
+        return;
     }
 
-    if (m_legacyWaveformContainer) {
-        m_legacyWaveformContainer->setVisible(layout != WorkspaceLayout::Conversation);
-    }
-
+    if (m_topModeStack) m_topModeStack->setCurrentIndex(0);
     if (layout == WorkspaceLayout::StackedSplit) {
         m_workspaceStack->setCurrentIndex(0);
         m_workspaceSplitter->setOrientation(Qt::Vertical);
@@ -1497,6 +1637,7 @@ void MainWindow::setWorkspaceLayout(WorkspaceLayout layout) {
         m_noteEditor->show();
         m_sentenceListView->show();
         m_workspaceSplitter->setSizes({400, 350});
+        m_prefs.recordLayoutIndex = 0;
     } else if (layout == WorkspaceLayout::SideSplit) {
         m_workspaceStack->setCurrentIndex(0);
         m_workspaceSplitter->setOrientation(Qt::Horizontal);
@@ -1505,14 +1646,13 @@ void MainWindow::setWorkspaceLayout(WorkspaceLayout layout) {
         m_noteEditor->show();
         m_sentenceListView->show();
         m_workspaceSplitter->setSizes({500, 500});
+        m_prefs.recordLayoutIndex = 1;
     } else if (layout == WorkspaceLayout::Tabbed) {
-        // Tabbed mode
         m_tabWidget->insertTab(0, m_noteEditor, QIcon(":/icons/file-text.svg"), tr("Notes"));
         m_tabWidget->insertTab(1, m_sentenceListView, QIcon(":/icons/subtitles.svg"), tr("Sentences"));
         m_tabWidget->setCurrentIndex(0);
         m_workspaceStack->setCurrentIndex(1);
-    } else if (layout == WorkspaceLayout::Conversation) {
-        m_workspaceStack->setCurrentIndex(2);
+        m_prefs.recordLayoutIndex = 2;
     }
 }
 
@@ -1522,7 +1662,7 @@ void MainWindow::onOpenFolder() {
 }
 
 // -----------------------------------------------------------------------------
-// Audio Recording Slots
+// Audio Recording Slots (Record Mode — Phase 1 & Phase 4)
 // -----------------------------------------------------------------------------
 
 void MainWindow::refreshAudioDevices() {
@@ -1533,7 +1673,9 @@ void MainWindow::refreshAudioDevices() {
     int defaultIndex = 0;
     for (int i = 0; i < devices.size(); ++i) {
         m_inputDeviceCombo->addItem(devices[i].description(), QVariant::fromValue(devices[i]));
-        if (devices[i].id() == defaultDev.id()) {
+        if (!m_prefs.inputDeviceId.isEmpty() && QString::fromLatin1(devices[i].id()) == m_prefs.inputDeviceId) {
+            defaultIndex = i;
+        } else if (m_prefs.inputDeviceId.isEmpty() && devices[i].id() == defaultDev.id()) {
             defaultIndex = i;
         }
     }
@@ -1547,71 +1689,146 @@ void MainWindow::onAudioInputDeviceChanged(int) {
 }
 
 void MainWindow::onRecordToggle() {
-    if (m_recorder->state() == AudioRecorder::State::Recording) {
-        QString audioPath = m_sessionManager->getAudioPath(m_currentSession.id);
+    if (m_recorder->state() != AudioRecorder::State::Stopped &&
+        m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord) {
+        const QString takeId = m_recorder->captureTakeId();
+        auto *take = m_currentSession.findTakeById(takeId);
+        QString audioPath = (take && !take->audioFileName.isEmpty())
+            ? m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName)
+            : QString();
+        if (m_recordSonioxActive) {
+            finishRecordSoniox(true);
+        }
         m_recorder->stopRecording(audioPath);
         m_recordBtn->setText(tr("Record"));
         m_recordBtn->setIcon(QIcon(":/icons/record.svg"));
-        m_recordBtn->setStyleSheet("background-color: #dc2626; color: white; font-weight: 600; padding: 4px 10px;");
+        m_recordBtn->setStyleSheet("QPushButton { background: #dc2626; color: white; font-weight: 700; font-size: 11px; padding: 3px 11px; min-height: 24px; border-radius: 4px; } QPushButton:hover { background: #ef4444; }");
         m_recordAppendBtn->setEnabled(true);
         m_pauseBtn->setEnabled(false);
-    } else {
-        QVariant data = m_inputDeviceCombo->currentData();
-        QAudioDevice dev = data.value<QAudioDevice>();
+        return;
+    }
 
-        if (m_recorder->startRecording(dev, false)) {
-            m_recordBtn->setText(tr("Stop"));
-            m_recordBtn->setIcon(QIcon(":/icons/stop.svg"));
-            m_recordBtn->setStyleSheet("background-color: #b91c1c; color: #fef08a; font-weight: 700; border: 2px solid #eab308; padding: 4px 10px;");
-            m_recordAppendBtn->setEnabled(false);
-            m_pauseBtn->setEnabled(true);
-            m_pauseBtn->setIcon(QIcon(":/icons/pause.svg"));
-            statusBar()->showMessage(tr("Recording fresh take..."));
+    if (m_convController && m_convController->hasAnyActiveActivity()) {
+        QMessageBox::information(this, tr("Conversation Active"),
+            tr("Pause or stop the active Conversation before recording in Record mode."));
+        return;
+    }
+
+    // Ensure we never record into a conversation take!
+    auto *cur = m_currentSession.currentTake();
+    if (!cur || m_sessionManager->isConversationTake(*cur)) {
+        auto &nt = m_currentSession.addNewTake();
+        m_currentSession.lastRecordTakeId = nt.id;
+        m_currentAudioPcm.clear();
+        m_currentSession.segments.clear();
+        m_sentenceListView->setSegments({});
+        m_waveformWidget->setAudioData({}, 0);
+        m_waveformWidget->setSegments({});
+        updateTakesUi();
+        cur = m_currentSession.currentTake();
+    }
+    if (!cur) return;
+
+    cur->audioRevision += 1;
+    cur->segments.clear();
+    m_currentSession.segments.clear();
+    m_sentenceListView->setSegments({});
+    m_waveformWidget->setSegments({});
+    m_currentSession.lastRecordTakeId = cur->id;
+
+    QAudioDevice dev = m_inputDeviceCombo->currentData().value<QAudioDevice>();
+    if (m_recorder->startRecording(dev, false, AudioRecorder::CaptureMode::LegacyRecord, cur->id, cur->audioRevision)) {
+        m_recordBtn->setText(tr("Stop"));
+        m_recordBtn->setIcon(QIcon(":/icons/stop.svg"));
+        m_recordBtn->setStyleSheet("background-color: #b91c1c; color: #fef08a; font-weight: 700; border: 2px solid #eab308; padding: 3px 11px; min-height: 24px; border-radius: 4px;");
+        m_recordAppendBtn->setEnabled(false);
+        m_pauseBtn->setEnabled(true);
+        m_pauseBtn->setIcon(QIcon(":/icons/pause.svg"));
+
+        // Optional Phase 4 live Soniox captions (never blocks local capture!)
+        const bool sonioxOk = startRecordSonioxIfSelected(false, cur->id, 0);
+        if (!sonioxOk && m_prefs.recordTranscriptionMode == OratoV2::RecordTranscriptionMode::SonioxLive) {
+            statusBar()->showMessage(tr("Recording locally (live Soniox unavailable — check banner)."), 4000);
+        } else {
+            statusBar()->showMessage(tr("Recording fresh take '%1'...").arg(cur->name));
         }
     }
 }
 
 void MainWindow::onRecordAppendToggle() {
-    if (m_recorder->state() == AudioRecorder::State::Recording) {
-        QString audioPath = m_sessionManager->getAudioPath(m_currentSession.id);
+    if (m_recorder->state() != AudioRecorder::State::Stopped &&
+        m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord) {
+        const QString takeId = m_recorder->captureTakeId();
+        auto *take = m_currentSession.findTakeById(takeId);
+        QString audioPath = (take && !take->audioFileName.isEmpty())
+            ? m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName)
+            : QString();
+        if (m_recordSonioxActive) {
+            finishRecordSoniox(true);
+        }
         m_recorder->stopRecording(audioPath);
         m_recordAppendBtn->setText(tr("Append"));
         m_recordAppendBtn->setIcon(QIcon(":/icons/mic-plus.svg"));
-        m_recordAppendBtn->setStyleSheet("background-color: #b91c1c; color: white; font-weight: 500; padding: 4px 8px;");
+        m_recordAppendBtn->setStyleSheet("QPushButton { background: #991b1b; color: white; font-weight: 600; font-size: 11px; padding: 3px 8px; min-height: 24px; border-radius: 4px; }");
         m_recordBtn->setEnabled(true);
         m_pauseBtn->setEnabled(false);
-    } else {
-        QVariant data = m_inputDeviceCombo->currentData();
-        QAudioDevice dev = data.value<QAudioDevice>();
+        return;
+    }
 
-        // Pass existing samples to recorder before appending
-        m_recorder->setPcmSamples(m_currentAudioPcm);
+    auto *cur = m_currentSession.currentTake();
+    if (!cur || m_sessionManager->isConversationTake(*cur)) {
+        QMessageBox::information(this, tr("Cannot Append"),
+            tr("Select a Record take before appending audio."));
+        return;
+    }
+    if (m_convController && m_convController->hasAnyActiveActivity()) {
+        QMessageBox::information(this, tr("Conversation Active"),
+            tr("Pause or stop the active Conversation before appending."));
+        return;
+    }
 
-        if (m_recorder->startRecording(dev, true)) {
-            m_recordAppendBtn->setText(tr("Stop"));
-            m_recordAppendBtn->setIcon(QIcon(":/icons/stop.svg"));
-            m_recordAppendBtn->setStyleSheet("background-color: #7f1d1d; color: #fef08a; font-weight: 700; border: 2px solid #f97316; padding: 4px 8px;");
-            m_recordBtn->setEnabled(false);
-            m_pauseBtn->setEnabled(true);
-            statusBar()->showMessage(tr("Appending to session audio (multi-paragraph mode)..."));
-        }
+    const qint64 appendOffsetMs = static_cast<qint64>((m_currentAudioPcm.size() * 1000LL) / 16000);
+    cur->audioRevision += 1;
+    m_currentSession.lastRecordTakeId = cur->id;
+
+    QAudioDevice dev = m_inputDeviceCombo->currentData().value<QAudioDevice>();
+    m_recorder->setPcmSamples(m_currentAudioPcm);
+
+    if (m_recorder->startRecording(dev, true, AudioRecorder::CaptureMode::LegacyRecord, cur->id, cur->audioRevision)) {
+        m_recordAppendBtn->setText(tr("Stop"));
+        m_recordAppendBtn->setIcon(QIcon(":/icons/stop.svg"));
+        m_recordAppendBtn->setStyleSheet("background-color: #7f1d1d; color: #fef08a; font-weight: 700; border: 2px solid #f97316; padding: 3px 8px; min-height: 24px; border-radius: 4px;");
+        m_recordBtn->setEnabled(false);
+        m_pauseBtn->setEnabled(true);
+        startRecordSonioxIfSelected(true, cur->id, appendOffsetMs);
+        statusBar()->showMessage(tr("Appending to '%1' from %2...").arg(cur->name, formatTime(appendOffsetMs)));
     }
 }
 
 void MainWindow::onRetake() {
+    auto *cur = m_currentSession.currentTake();
+    if (!cur || m_sessionManager->isConversationTake(*cur)) return;
     auto reply = QMessageBox::question(
         this, tr("Retake Audio"),
-        tr("Are you sure you want to clear current audio and start a new take?"),
+        tr("Clear current take '%1' audio and transcript?").arg(cur->name),
         QMessageBox::Yes | QMessageBox::No
     );
     if (reply == QMessageBox::Yes) {
-        if (m_recorder->state() == AudioRecorder::State::Recording) {
+        if (m_recordSonioxActive) stopRecordSonioxNow(QStringLiteral("retake"));
+        if (m_recorder->state() != AudioRecorder::State::Stopped &&
+            m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord) {
             m_recorder->stopRecording();
         }
         m_recorder->clearAudio();
         m_currentAudioPcm.clear();
+        cur->audioRevision += 1;
+        cur->durationMs = 0;
+        cur->segments.clear();
         m_currentSession.durationMs = 0;
+        m_currentSession.segments.clear();
+        m_sentenceListView->setSegments({});
         m_waveformWidget->setAudioData(m_currentAudioPcm, 0);
+        m_waveformWidget->setSegments({});
         m_player->stop();
         m_player->setSource(QString());
         m_recordingTimeLabel->setText("00:00.0");
@@ -1632,33 +1849,240 @@ void MainWindow::onPauseToggle() {
 }
 
 void MainWindow::onRecordingDurationChanged(qint64 ms) {
-    m_recordingTimeLabel->setText(formatTime(ms));
+    if (m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord) {
+        m_recordingTimeLabel->setText(formatTime(ms));
+    }
 }
 
 void MainWindow::onRecordingFinished(const QString &savedPath, qint64 durationMs) {
-    m_currentAudioPcm = m_recorder->pcmSamples();
-    m_currentSession.durationMs = durationMs;
+    onLegacyRecordingFinished(m_recorder->captureTakeId(), m_recorder->captureAudioRevision(), savedPath, durationMs);
+}
 
-    if (m_currentSession.takes.isEmpty()) {
-        m_currentSession.addNewTake("Take 1");
+void MainWindow::onLegacyRecordingFinished(const QString &takeId, int audioRevision, const QString &savedPath, qint64 durationMs) {
+    Q_UNUSED(savedPath);
+    // Strict mode & take-ID routing (Phase 1): never touch conversation takes or wrong takes!
+    auto *targetTake = m_currentSession.findTakeById(takeId);
+    if (!targetTake || m_sessionManager->isConversationTake(*targetTake)) {
+        qWarning() << "[MainWindow] Ignored legacyRecordingFinished for missing/conversation take:" << takeId;
+        return;
     }
-    auto *curTake = m_currentSession.currentTake();
-    if (curTake) {
-        curTake->durationMs = durationMs;
-        curTake->segments = m_currentSession.segments;
-        if (curTake->audioFileName.isEmpty()) {
-            curTake->audioFileName = curTake->id + ".wav";
+    if (targetTake->audioRevision != audioRevision && audioRevision > 0) {
+        qWarning() << "[MainWindow] Ignored stale legacyRecordingFinished rev" << audioRevision << "for" << takeId;
+        return;
+    }
+
+    const std::vector<float> samples = m_recorder->pcmSamples();
+    targetTake->durationMs = durationMs;
+    if (targetTake->audioFileName.isEmpty()) {
+        targetTake->audioFileName = targetTake->id + QStringLiteral(".wav");
+    }
+
+    QString saveErr;
+    const QString takePath = m_sessionManager->getTakeAudioPath(m_currentSession.id, targetTake->audioFileName);
+    auto *cur = m_currentSession.currentTake();
+    const bool isCurrent = (cur && cur->id == takeId);
+
+    if (isCurrent) {
+        m_currentAudioPcm = samples;
+        m_currentSession.durationMs = durationMs;
+        targetTake->segments = m_currentSession.segments;
+        m_waveformWidget->setAudioData(m_currentAudioPcm, durationMs);
+        if (!m_sessionManager->saveSession(m_currentSession, m_currentAudioPcm, &saveErr)) {
+            QMessageBox::warning(this, tr("Save Failed"),
+                tr("Recording finished, but saving failed: %1").arg(saveErr));
+        } else if (QFile::exists(takePath)) {
+            m_player->setSource(takePath);
         }
-        QString takePath = m_sessionManager->getTakeAudioPath(m_currentSession.id, curTake->audioFileName);
-        AudioUtils::writeWavFile(takePath, m_currentAudioPcm, 16000, 1);
+    } else {
+        // Save strictly to target take without touching current UI take!
+        QDir().mkpath(m_sessionManager->getTakesDirectory(m_currentSession.id));
+        const QString tmpPath = takePath + QStringLiteral(".tmp");
+        if (AudioUtils::writeWavFile(tmpPath, samples, 16000, 1)) {
+            QFile::remove(takePath);
+            QFile::rename(tmpPath, takePath);
+        }
+        m_sessionManager->saveSessionMetadataAndNote(m_currentSession, &saveErr);
     }
 
-    m_waveformWidget->setAudioData(m_currentAudioPcm, durationMs);
-    m_player->setSource(savedPath);
-
-    onSaveSession();
     updateTakesUi();
-    statusBar()->showMessage(tr("Recording complete (%1). Ready to transcribe.").arg(formatTime(durationMs)));
+    if (m_prefs.recordTranscriptionMode == OratoV2::RecordTranscriptionMode::WhisperLocal) {
+        statusBar()->showMessage(tr("Recording complete (%1). Click Transcribe to run local Whisper.").arg(formatTime(durationMs)));
+    } else if (m_prefs.recordTranscriptionMode == OratoV2::RecordTranscriptionMode::SonioxLive) {
+        statusBar()->showMessage(tr("Recording complete (%1).").arg(formatTime(durationMs)));
+    } else {
+        statusBar()->showMessage(tr("Saved local audio (%1).").arg(formatTime(durationMs)));
+    }
+}
+
+bool MainWindow::startRecordSonioxIfSelected(bool appendMode, const QString &takeId, qint64 startOffsetMs) {
+    if (m_prefs.recordTranscriptionMode != OratoV2::RecordTranscriptionMode::SonioxLive) {
+        if (m_recordCloudStatusLabel) m_recordCloudStatusLabel->hide();
+        return false;
+    }
+    if (!OratoV2::SonioxClient::isCompiledIn()) {
+        if (m_recordCloudStatusLabel) {
+            m_recordCloudStatusLabel->setText(tr("Live Soniox unavailable in this offline build — recording locally ($0)."));
+            m_recordCloudStatusLabel->show();
+        }
+        return false;
+    }
+    const QString key = OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::Soniox);
+    if (key.isEmpty()) {
+        if (m_recordCloudStatusLabel) {
+            m_recordCloudStatusLabel->setText(tr("No Soniox API key configured (Settings → Cloud & Privacy) — recording locally ($0)."));
+            m_recordCloudStatusLabel->show();
+        }
+        return false;
+    }
+    m_recordSonioxReservationId.clear();
+    if (m_budgetController) {
+        auto res = m_budgetController->reserveLiveInterval(OratoV2::ServiceKind::SonioxCaptions, takeId,
+                                                           QStringLiteral("soniox"), m_prefs.sonioxModel, 60);
+        if (!res.allowed) {
+            if (m_recordCloudStatusLabel) {
+                m_recordCloudStatusLabel->setText(tr("Soniox budget limit reached (%1) — recording locally ($0).").arg(res.denyReason));
+                m_recordCloudStatusLabel->show();
+            }
+            return false;
+        }
+        m_recordSonioxReservationId = res.reservationId;
+    }
+
+    if (!m_recordTimeline) m_recordTimeline = new OratoV2::TimelineIndex(this);
+    if (!m_recordFanout) m_recordFanout = new OratoV2::AudioFanout(nullptr, this);
+    if (!m_recordSonioxClient) {
+        m_recordSonioxClient = new OratoV2::SonioxClient(nullptr, this);
+        connect(m_recordSonioxClient, &OratoV2::SonioxClient::draftCaptionUpdated, this,
+                [this](quint64, const QString &cid, qint64 s, qint64 e, const QString &txt, const QString &lang, const QString &ep) {
+            if (!m_recordTimeline || m_recordSonioxTakeId.isEmpty()) return;
+            auto *take = m_currentSession.findTakeById(m_recordSonioxTakeId);
+            if (!take || m_sessionManager->isConversationTake(*take)) return;
+            m_recordTimeline->updateDraftCue(cid, OratoV2::SpeakerRole::Me, OratoV2::TrackKind::Mic,
+                                             s, e, txt, QStringLiteral("soniox"), lang, ep);
+            auto segs = m_recordTimeline->toLegacySegments();
+            take->segments = segs;
+            if (m_currentSession.currentTake() && m_currentSession.currentTake()->id == m_recordSonioxTakeId) {
+                m_currentSession.segments = segs;
+                m_sentenceListView->setSegments(segs);
+                m_waveformWidget->setSegments(segs);
+            }
+        });
+        connect(m_recordSonioxClient, &OratoV2::SonioxClient::finalCaptionCommitted, this,
+                [this](quint64, const QString &cid, qint64 s, qint64 e, const QString &txt, double conf,
+                       const QString &lang, const QList<OratoV2::WordTiming> &words, const QString &ep) {
+            if (!m_recordTimeline || m_recordSonioxTakeId.isEmpty()) return;
+            auto *take = m_currentSession.findTakeById(m_recordSonioxTakeId);
+            if (!take || m_sessionManager->isConversationTake(*take)) return;
+            m_recordTimeline->commitFinalCue(cid, OratoV2::SpeakerRole::Me, OratoV2::TrackKind::Mic,
+                                             s, e, txt, QStringLiteral("soniox"), conf, lang,
+                                             OratoV2::TimingQuality::AsrEstimate, words, ep);
+            auto segs = m_recordTimeline->toLegacySegments();
+            take->segments = segs;
+            if (m_currentSession.currentTake() && m_currentSession.currentTake()->id == m_recordSonioxTakeId) {
+                m_currentSession.segments = segs;
+                m_sentenceListView->setSegments(segs);
+                m_waveformWidget->setSegments(segs);
+            }
+        });
+        connect(m_recordSonioxClient, &OratoV2::SonioxClient::errorOccurred, this,
+                [this](quint64, const QString &err) {
+            if (m_recordCloudStatusLabel) {
+                m_recordCloudStatusLabel->setText(tr("Live Soniox stopped (%1) — local recording continues.").arg(err));
+                m_recordCloudStatusLabel->show();
+            }
+            m_recordSonioxActive = false;
+            m_recordSonioxFinishing = false;
+            if (m_recordStopCloudBtn) m_recordStopCloudBtn->hide();
+        });
+        connect(m_recordSonioxClient, &OratoV2::SonioxClient::streamFinished, this, [this](quint64, const QString &) {
+            m_recordSonioxActive = false;
+            m_recordSonioxFinishing = false;
+            if (m_recordStopCloudBtn) m_recordStopCloudBtn->hide();
+            if (m_recordCloudStatusLabel) {
+                m_recordCloudStatusLabel->setText(tr("Live Soniox captions finalized."));
+                m_recordCloudStatusLabel->show();
+            }
+        });
+        connect(m_recordSonioxClient, &OratoV2::SonioxClient::disconnected, this, [this](quint64, const QString &, const QString &) {
+            m_recordSonioxActive = false;
+            m_recordSonioxFinishing = false;
+            if (m_recordStopCloudBtn) m_recordStopCloudBtn->hide();
+        });
+    }
+
+    if (!appendMode) {
+        m_recordTimeline->clear();
+    }
+    const QString ep = OratoV2::newId("rec_ep");
+    m_recordFanout->resetForNewEpoch(1, ep);
+    m_recordFanout->setSophonQueueEnabled(false);
+    m_recordFanout->setSonioxQueueEnabled(true);
+    m_recordFanout->setInputGain(1.0f); // send clean pre-gain audio!
+
+    m_recordSonioxClient->setAudioQueue(m_recordFanout->sonioxQueue());
+    m_recordSonioxClient->setEpochStartTakeUs(appendMode ? (startOffsetMs * 1000LL) : 0);
+
+    OratoV2::SonioxConfig xcfg;
+    xcfg.endpoint = m_prefs.sonioxEndpoint;
+    xcfg.model = m_prefs.sonioxModel;
+    xcfg.languageHints = m_prefs.sonioxLanguageHints;
+    xcfg.vocabulary = m_prefs.sonioxVocabulary;
+    xcfg.enableReconnect = false;
+
+    m_recordSonioxTakeId = takeId;
+    m_recordSonioxFinishing = false;
+    if (!m_recordSonioxClient->connectSession(1, ep, xcfg, key, false)) {
+        if (m_budgetController && !m_recordSonioxReservationId.isEmpty()) {
+            m_budgetController->releaseReservation(m_recordSonioxReservationId, QStringLiteral("connect_failed"));
+            m_recordSonioxReservationId.clear();
+        }
+        if (m_recordCloudStatusLabel) {
+            m_recordCloudStatusLabel->setText(tr("Could not connect Soniox (%1) — recording locally ($0).")
+                .arg(m_recordSonioxClient->lastError()));
+            m_recordCloudStatusLabel->show();
+        }
+        return false;
+    }
+    m_recordSonioxActive = true;
+    if (m_recordStopCloudBtn) m_recordStopCloudBtn->show();
+    if (m_recordCloudStatusLabel) {
+        m_recordCloudStatusLabel->setText(appendMode
+            ? tr("Soniox live captions active (new speech from %1 only — earlier audio not uploaded).").arg(formatTime(startOffsetMs))
+            : tr("Soniox live captions active (cloud upload enabled)."));
+        m_recordCloudStatusLabel->show();
+    }
+    return true;
+}
+
+void MainWindow::finishRecordSoniox(bool graceful) {
+    if (!m_recordSonioxClient) return;
+    if (m_recordFanout) m_recordFanout->flushPendingChunk();
+    m_recordSonioxActive = false;
+    m_recordSonioxFinishing = graceful;
+    if (graceful) {
+        m_recordSonioxClient->finishGracefully();
+        if (m_recordCloudStatusLabel) {
+            m_recordCloudStatusLabel->setText(tr("Finalizing Soniox live captions…"));
+            m_recordCloudStatusLabel->show();
+        }
+    } else {
+        m_recordSonioxClient->disconnectImmediately(QStringLiteral("user_stop"));
+    }
+    if (m_recordStopCloudBtn) m_recordStopCloudBtn->hide();
+}
+
+void MainWindow::stopRecordSonioxNow(const QString &reason) {
+    if (m_recordFanout) m_recordFanout->purgeSonioxQueue();
+    m_recordSonioxActive = false;
+    m_recordSonioxFinishing = false;
+    if (m_recordSonioxClient) {
+        m_recordSonioxClient->disconnectImmediately(reason);
+    }
+    if (m_recordStopCloudBtn) m_recordStopCloudBtn->hide();
+    if (m_recordCloudStatusLabel) {
+        m_recordCloudStatusLabel->setText(tr("Live Soniox stopped — local recording continues."));
+        m_recordCloudStatusLabel->show();
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1769,6 +2193,11 @@ void MainWindow::onNoteTimestampClicked(qint64 ms) {
 // -----------------------------------------------------------------------------
 
 void MainWindow::refreshModelList() {
+    const QString keepPath = !m_modelCombo->currentData().toString().isEmpty()
+        ? m_modelCombo->currentData().toString()
+        : m_prefs.whisperModelPath;
+
+    m_modelCombo->blockSignals(true);
     m_modelCombo->clear();
     auto installed = m_modelManager->installedModels();
 
@@ -1779,15 +2208,16 @@ void MainWindow::refreshModelList() {
     if (m_modelCombo->count() == 0) {
         m_modelCombo->addItem(tr("(No models installed)"), QString());
     } else {
-        // Select German model by default if present
-        for (int i = 0; i < m_modelCombo->count(); ++i) {
-            if (m_modelCombo->itemText(i).contains("German", Qt::CaseInsensitive)) {
-                m_modelCombo->setCurrentIndex(i);
-                break;
-            }
+        int pickIdx = !keepPath.isEmpty() ? m_modelCombo->findData(keepPath) : -1;
+        if (pickIdx < 0) pickIdx = 0;
+        m_modelCombo->setCurrentIndex(pickIdx);
+        QString path = m_modelCombo->itemData(pickIdx).toString();
+        if (!path.isEmpty()) {
+            m_whisper->setModelPath(path);
+            m_currentSession.whisperModel = path;
         }
-        onModelSelectionChanged(m_modelCombo->currentIndex());
     }
+    m_modelCombo->blockSignals(false);
 }
 
 void MainWindow::onModelSelectionChanged(int idx) {
@@ -1795,12 +2225,83 @@ void MainWindow::onModelSelectionChanged(int idx) {
     if (!path.isEmpty()) {
         m_whisper->setModelPath(path);
         m_currentSession.whisperModel = path;
+        m_prefs.whisperModelPath = path;
+        OratoV2::AppSettingsStore::save(m_prefs, m_prefsOverridePath);
+    }
+}
+
+void MainWindow::updateRecordTranscriptionUi() {
+    const auto mode = m_prefs.recordTranscriptionMode;
+    const bool isWhisper = (mode == OratoV2::RecordTranscriptionMode::WhisperLocal);
+    const bool isOpenRouter = (mode == OratoV2::RecordTranscriptionMode::OpenRouterStt);
+    if (m_modelCombo) m_modelCombo->setVisible(isWhisper);
+    if (m_addModelBtn) m_addModelBtn->setVisible(isWhisper);
+    if (m_openRouterSttModelCombo) m_openRouterSttModelCombo->setVisible(isOpenRouter);
+    if (m_transcribeBtn) {
+        m_transcribeBtn->setVisible(isWhisper || isOpenRouter);
+        m_transcribeBtn->setText(isOpenRouter ? tr("Transcribe (Cloud)") : tr("Transcribe"));
     }
 }
 
 void MainWindow::onTranscribeClicked() {
     if (m_currentAudioPcm.empty()) {
         QMessageBox::warning(this, tr("No Audio"), tr("Please record or open an audio session first."));
+        return;
+    }
+
+    auto *cur = m_currentSession.currentTake();
+    m_pendingWhisperTakeId = cur ? cur->id : QString();
+    m_pendingWhisperAudioRev = cur ? cur->audioRevision : 0;
+
+    if (m_prefs.recordTranscriptionMode == OratoV2::RecordTranscriptionMode::OpenRouterStt) {
+        if (!m_openRouterSttClient) {
+            m_openRouterSttClient = new OratoV2::OpenRouterSttClient(m_budgetController, this);
+            connect(m_openRouterSttClient, &OratoV2::OpenRouterSttClient::transcriptionStarted, this, [this]() {
+                m_transcribeBtn->setEnabled(false);
+                m_transcribeProgress->show();
+                m_transcribeProgress->setValue(5);
+                statusBar()->showMessage(tr("OpenRouter STT transcribing audio (%1)…").arg(m_prefs.openRouterSttModel));
+            });
+            connect(m_openRouterSttClient, &OratoV2::OpenRouterSttClient::progress, this, &MainWindow::onWhisperProgress);
+            connect(m_openRouterSttClient, &OratoV2::OpenRouterSttClient::transcriptionCompletedForTake, this,
+                    [this](const QString &takeId, int audioRev, const QList<AudioSegment> &segments) {
+                auto *active = m_currentSession.currentTake();
+                if (!takeId.isEmpty() && (!active || active->id != takeId || active->audioRevision != audioRev)) {
+                    m_transcribeBtn->setEnabled(true);
+                    m_transcribeProgress->hide();
+                    statusBar()->showMessage(tr("Ignored stale OpenRouter STT result for another take or revision."), 4000);
+                    return;
+                }
+                onWhisperCompleted(segments);
+            });
+            connect(m_openRouterSttClient, &OratoV2::OpenRouterSttClient::transcriptionFailedForTake, this,
+                    [this](const QString &takeId, int audioRev, const QString &err) {
+                auto *active = m_currentSession.currentTake();
+                if (!takeId.isEmpty() && (!active || active->id != takeId || active->audioRevision != audioRev)) {
+                    m_transcribeBtn->setEnabled(true);
+                    m_transcribeProgress->hide();
+                    return;
+                }
+                onWhisperFailed(err);
+            });
+            connect(m_openRouterSttClient, &OratoV2::OpenRouterSttClient::networkBytesTransferred,
+                    m_resourceMonitor, &OratoV2::ResourceMonitor::addNetworkBytes);
+        }
+
+        OratoV2::OpenRouterSttConfig cfg;
+        cfg.endpoint = m_prefs.openRouterSttEndpoint;
+        cfg.modelsEndpoint = OratoV2::OpenRouterSttClient::deriveModelsEndpoint(cfg.endpoint);
+        cfg.model = m_openRouterSttModelCombo ? m_openRouterSttModelCombo->currentText().trimmed() : m_prefs.openRouterSttModel;
+        cfg.language = m_languageCombo ? m_languageCombo->currentData().toString() : m_prefs.defaultLanguage;
+        cfg.requireZdr = m_prefs.openRouterRequireZdr;
+        cfg.denyDataCollection = m_prefs.openRouterDenyDataCollection;
+        cfg.requestVerboseJson = true;
+
+        QString err;
+        const QString key = OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::OpenRouter);
+        if (!m_openRouterSttClient->transcribe(m_currentAudioPcm, m_pendingWhisperTakeId, m_pendingWhisperAudioRev, cfg, key, &err)) {
+            QMessageBox::warning(this, tr("OpenRouter STT Blocked"), err);
+        }
         return;
     }
 
@@ -1815,7 +2316,9 @@ void MainWindow::onTranscribeClicked() {
 
     m_whisper->setModelPath(modelPath);
     m_whisper->setLanguage(m_languageCombo->currentData().toString());
-    m_whisper->transcribe(m_currentAudioPcm);
+    m_whisper->setTranslate(m_prefs.whisperTranslateToEnglish);
+    if (m_prefs.whisperThreads > 0) m_whisper->setThreads(m_prefs.whisperThreads);
+    m_whisper->transcribe(m_currentAudioPcm, m_pendingWhisperTakeId, m_pendingWhisperAudioRev);
 }
 
 void MainWindow::onWhisperStarted() {
@@ -1837,6 +2340,9 @@ void MainWindow::onWhisperCompleted(const QList<AudioSegment> &segments) {
     m_transcribeProgress->hide();
 
     m_currentSession.segments = segments;
+    if (auto *cur = m_currentSession.currentTake(); cur && !m_sessionManager->isConversationTake(*cur)) {
+        cur->segments = segments;
+    }
     m_sentenceListView->setSegments(segments);
     m_waveformWidget->setSegments(segments);
 
@@ -1857,8 +2363,15 @@ void MainWindow::onWhisperFailed(const QString &err) {
 
 void MainWindow::onTtsSentenceRequested(int id, const QString &text) {
     m_requestingTtsSentenceId = id;
+    auto *cur = m_currentSession.currentTake();
+    m_pendingTtsTakeId = cur ? cur->id : QString();
+    m_pendingTtsAudioRev = cur ? cur->audioRevision : 0;
     QString outDir = m_sessionManager->getTtsDirectory(m_currentSession.id);
-    QString outPath = QString("%1/tts_sentence_%2.wav").arg(outDir).arg(id);
+    QDir().mkpath(outDir);
+    const QString lang = m_currentSession.language;
+    const QString voice = OratoV2::AppSettingsStore::preferredTtsVoice(m_prefs, lang);
+    const QString hash = OratoV2::SecurityUtils::sha256Bytes((text + "|" + lang + "|" + voice).toUtf8()).left(10);
+    QString outPath = QString("%1/tts_sentence_%2_%3.wav").arg(outDir).arg(id).arg(hash);
 
     if (QFile::exists(outPath)) {
         m_player->setSource(outPath);
@@ -1866,8 +2379,6 @@ void MainWindow::onTtsSentenceRequested(int id, const QString &text) {
         return;
     }
 
-    QString lang = m_currentSession.language;
-    QString voice = m_tts->defaultVoiceForLanguage(lang);
     statusBar()->showMessage(tr("Generating Pocket TTS pronunciation for sentence #%1...").arg(id));
     m_tts->generateSpeech(text, outPath, lang, voice);
 }
@@ -1875,13 +2386,18 @@ void MainWindow::onTtsSentenceRequested(int id, const QString &text) {
 void MainWindow::onTtsStudioGenerate() {
     QString text = m_ttsInputEdit->text();
     QString voice = m_ttsVoiceCombo->currentData().toString();
-    QString outPath = QString("/tmp/pocket_tts_studio_%1.wav").arg(QDateTime::currentMSecsSinceEpoch());
+    QString lang = m_currentSession.language.isEmpty() ? m_prefs.defaultLanguage : m_currentSession.language;
+    QString outDir = m_sessionManager->getTtsDirectory(m_currentSession.id);
+    QDir().mkpath(outDir);
+    QString outPath = QString("%1/pocket_tts_studio_%2.wav").arg(outDir).arg(QDateTime::currentMSecsSinceEpoch());
 
     m_ttsGenerateBtn->setEnabled(false);
     m_ttsStatusLabel->setText(tr("Generating speech..."));
 
     m_requestingTtsSentenceId = -1;
-    m_tts->generateSpeech(text, outPath, "german", voice);
+    m_pendingTtsTakeId.clear();
+    m_pendingConvTtsFeedbackId.clear();
+    m_tts->generateSpeech(text, outPath, lang, voice);
 }
 
 void MainWindow::onTtsStarted(const QString &) {
@@ -1905,10 +2421,16 @@ void MainWindow::onTtsCompleted(const QString &outputPath) {
     }
 
     if (m_requestingTtsSentenceId != -1) {
-        m_sentenceListView->markTtsAvailable(m_requestingTtsSentenceId, outputPath);
-        m_player->setSource(outputPath);
-        m_player->play();
+        auto *cur = m_currentSession.currentTake();
+        const bool sameTake = m_pendingTtsTakeId.isEmpty() ||
+                              (cur && cur->id == m_pendingTtsTakeId && cur->audioRevision == m_pendingTtsAudioRev);
+        if (sameTake) {
+            m_sentenceListView->markTtsAvailable(m_requestingTtsSentenceId, outputPath);
+            m_player->setSource(outputPath);
+            m_player->play();
+        }
         m_requestingTtsSentenceId = -1;
+        m_pendingTtsTakeId.clear();
     }
 
     statusBar()->showMessage(tr("Pocket TTS audio ready: %1").arg(outputPath));
@@ -1921,28 +2443,119 @@ void MainWindow::onTtsFailed(const QString &err) {
 }
 
 // -----------------------------------------------------------------------------
-// Session Slots
+// Session & Navigation Guard Slots (Phase 1 & Phase 5)
 // -----------------------------------------------------------------------------
 
+bool MainWindow::confirmLeaveActiveWork(const QString &actionLabel) {
+    const bool recordActive = (m_recorder && m_recorder->state() != AudioRecorder::State::Stopped &&
+                               m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord);
+    const bool convActive = (m_convController && m_convController->hasAnyActiveActivity());
+    if (!recordActive && !convActive && !m_recordSonioxActive) return true;
+
+    QMessageBox box(this);
+    box.setWindowTitle(tr("Active Work Running"));
+    box.setIcon(QMessageBox::Question);
+    box.setText(tr("An active recording or cloud stream is running.\nPause it before you %1?").arg(actionLabel));
+    auto *pauseBtn = box.addButton(tr("Pause and switch"), QMessageBox::AcceptRole);
+    box.addButton(tr("Stay here"), QMessageBox::RejectRole);
+    box.exec();
+    if (box.clickedButton() != pauseBtn) return false;
+
+    if (m_recordSonioxActive) stopRecordSonioxNow(QStringLiteral("mode_or_session_switch"));
+    if (recordActive) {
+        const QString takeId = m_recorder->captureTakeId();
+        auto *take = m_currentSession.findTakeById(takeId);
+        const QString path = (take && !take->audioFileName.isEmpty())
+            ? m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName) : QString();
+        m_recorder->stopRecording(path);
+        m_recordBtn->setText(tr("Record"));
+        m_recordBtn->setEnabled(true);
+        m_recordAppendBtn->setText(tr("Append"));
+        m_recordAppendBtn->setEnabled(true);
+        m_pauseBtn->setEnabled(false);
+    }
+    if (convActive) {
+        m_convController->pauseAll(QStringLiteral("mode_or_session_switch"));
+    }
+    return true;
+}
+
+bool MainWindow::saveDirtyCurrentSession(bool showDialogOnFailure) {
+    if (m_currentSession.id.isEmpty()) return true;
+    if (!m_notesDirty && !m_titleDirty) return true;
+
+    if (m_sessionTitleEdit) m_currentSession.title = m_sessionTitleEdit->text();
+    if (m_noteEditor) m_currentSession.noteMarkdown = m_noteEditor->markdownText();
+    QString err;
+    if (!m_sessionManager->saveSessionMetadataAndNote(m_currentSession, &err)) {
+        if (showDialogOnFailure) {
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Warning);
+            box.setWindowTitle(tr("Save Failed"));
+            box.setText(tr("Could not save changes to this session:\n%1").arg(err));
+            auto *retryBtn = box.addButton(tr("Retry"), QMessageBox::AcceptRole);
+            auto *copyBtn = box.addButton(tr("Save a copy…"), QMessageBox::ActionRole);
+            box.addButton(tr("Cancel"), QMessageBox::RejectRole);
+            box.exec();
+            if (box.clickedButton() == retryBtn) {
+                return saveDirtyCurrentSession(true);
+            }
+            if (box.clickedButton() == copyBtn) {
+                const QString copyPath = QFileDialog::getSaveFileName(this, tr("Save Session Copy"),
+                    QDir::homePath() + "/orato-note-copy.md", tr("Markdown (*.md)"));
+                if (!copyPath.isEmpty()) {
+                    OratoV2::SecurityUtils::writeFileAtomic(copyPath, m_currentSession.noteMarkdown.toUtf8(), true);
+                }
+            }
+        }
+        return false;
+    }
+    m_notesDirty = false;
+    m_titleDirty = false;
+    return true;
+}
+
 void MainWindow::onNewSession() {
-    m_currentSession = m_sessionManager->createNewSession();
+    if (!m_currentSession.id.isEmpty()) {
+        if (!confirmLeaveActiveWork(tr("create a new session"))) return;
+        if (!saveDirtyCurrentSession(true)) return;
+    }
+    m_currentSession = m_sessionManager->createNewSession(QString(), m_prefs.defaultLanguage);
     m_currentAudioPcm.clear();
+    m_notesDirty = false;
+    m_titleDirty = false;
     loadCurrentSessionData();
     updateSessionList();
+    if (m_sessionListWidget) {
+        for (int i = 0; i < m_sessionListWidget->count(); ++i) {
+            if (m_sessionListWidget->item(i)->data(Qt::UserRole + 3).toString() == m_currentSession.id) {
+                m_sessionListWidget->blockSignals(true);
+                m_sessionListWidget->setCurrentRow(i);
+                m_sessionListWidget->blockSignals(false);
+                break;
+            }
+        }
+    }
 }
 
 void MainWindow::onSaveSession() {
-    m_currentSession.title = m_sessionTitleEdit->text();
-    m_currentSession.noteMarkdown = m_noteEditor->markdownText();
+    if (m_sessionTitleEdit) m_currentSession.title = m_sessionTitleEdit->text();
+    if (m_noteEditor) m_currentSession.noteMarkdown = m_noteEditor->markdownText();
     m_currentSession.segments = m_sentenceListView->segments();
 
+    QString err;
     auto *curTake = m_currentSession.currentTake();
     if (curTake && m_sessionManager->isConversationTake(*curTake)) {
         if (m_convController && m_convController->writer()) {
             m_convController->timeline()->persistToWriter(m_convController->writer());
             m_convController->writer()->checkpoint(false);
         }
-        m_sessionManager->saveSession(m_currentSession);
+        if (!m_sessionManager->saveSessionMetadataAndNote(m_currentSession, &err)) {
+            QMessageBox::warning(this, tr("Save Failed"), err);
+            return;
+        }
+        m_notesDirty = false;
+        m_titleDirty = false;
         updateTakesUi();
         statusBar()->showMessage(tr("Conversation session saved: %1").arg(m_currentSession.title));
         return;
@@ -1952,14 +2565,23 @@ void MainWindow::onSaveSession() {
         curTake->durationMs = m_currentSession.durationMs;
     }
 
-    m_sessionManager->saveSession(m_currentSession, m_currentAudioPcm);
+    if (!m_sessionManager->saveSession(m_currentSession, m_currentAudioPcm, &err)) {
+        QMessageBox::warning(this, tr("Save Failed"), err);
+        return;
+    }
+    m_notesDirty = false;
+    m_titleDirty = false;
     updateTakesUi();
     statusBar()->showMessage(tr("Session saved: %1").arg(m_currentSession.title));
 }
 
 void MainWindow::onDeleteSession() {
-    int row = m_sessionListWidget->currentRow();
-    if (row < 0) return;
+    auto *item = m_sessionListWidget->currentItem();
+    if (!item) return;
+    const QString targetId = item->data(Qt::UserRole + 3).toString();
+    if (targetId.isEmpty()) return;
+
+    if (targetId == m_currentSession.id && !confirmLeaveActiveWork(tr("delete this session"))) return;
 
     auto reply = QMessageBox::question(
         this, tr("Delete Session"),
@@ -1968,22 +2590,57 @@ void MainWindow::onDeleteSession() {
     );
 
     if (reply == QMessageBox::Yes) {
-        m_sessionManager->deleteSession(m_currentSession.id);
+        if (targetId == m_currentSession.id && m_convController) {
+            m_convController->closeTake();
+        }
+        m_sessionManager->deleteSession(targetId);
+        m_notesDirty = false;
+        m_titleDirty = false;
         updateSessionList();
         if (m_sessionListWidget->count() > 0) {
             m_sessionListWidget->setCurrentRow(0);
         } else {
+            m_currentSession = SessionData();
             onNewSession();
         }
     }
 }
 
 void MainWindow::onSessionSelected(int row) {
-    if (row < 0) return;
-    auto sessions = m_sessionManager->listSessions();
-    if (row < sessions.size()) {
-        m_sessionManager->loadSession(sessions[row].id, m_currentSession, m_currentAudioPcm);
-        loadCurrentSessionData();
+    if (row < 0 || row >= m_sessionListWidget->count()) return;
+    auto *item = m_sessionListWidget->item(row);
+    const QString sessionId = item ? item->data(Qt::UserRole + 3).toString() : QString();
+    if (sessionId.isEmpty() || sessionId == m_currentSession.id) return;
+
+    if (!confirmLeaveActiveWork(tr("switch sessions")) || !saveDirtyCurrentSession(true)) {
+        m_sessionListWidget->blockSignals(true);
+        for (int i = 0; i < m_sessionListWidget->count(); ++i) {
+            if (m_sessionListWidget->item(i)->data(Qt::UserRole + 3).toString() == m_currentSession.id) {
+                m_sessionListWidget->setCurrentRow(i);
+                break;
+            }
+        }
+        m_sessionListWidget->blockSignals(false);
+        return;
+    }
+
+    SessionData nextSession;
+    std::vector<float> nextPcm;
+    QStringList warnings;
+    if (!m_sessionManager->loadSession(sessionId, nextSession, nextPcm, &warnings)) {
+        QMessageBox::warning(this, tr("Load Failed"), tr("Could not load selected session."));
+        return;
+    }
+    if (m_convController && m_convController->isTakeOpen()) {
+        m_convController->closeTake();
+    }
+    m_currentSession = std::move(nextSession);
+    m_currentAudioPcm = std::move(nextPcm);
+    m_notesDirty = false;
+    m_titleDirty = false;
+    loadCurrentSessionData();
+    if (!warnings.isEmpty()) {
+        statusBar()->showMessage(warnings.join(QStringLiteral(" | ")), 8000);
     }
 }
 
@@ -1996,8 +2653,19 @@ void MainWindow::loadCurrentSessionData() {
         m_sessionDateBadge->setText(m_currentSession.createdAt.toString("yyyy-MM-dd hh:mm"));
     }
 
+    m_noteEditor->blockSignals(true);
     m_noteEditor->setMarkdownText(m_currentSession.noteMarkdown);
+    m_noteEditor->blockSignals(false);
     updateTakesUi();
+
+    if (m_languageCombo) {
+        int li = m_languageCombo->findData(m_currentSession.language);
+        if (li >= 0) {
+            m_languageCombo->blockSignals(true);
+            m_languageCombo->setCurrentIndex(li);
+            m_languageCombo->blockSignals(false);
+        }
+    }
 
     auto *curTake = m_currentSession.currentTake();
     if (curTake && m_sessionManager->isConversationTake(*curTake)) {
@@ -2005,22 +2673,27 @@ void MainWindow::loadCurrentSessionData() {
         return;
     }
     if (m_currentLayout == WorkspaceLayout::Conversation) {
-        setWorkspaceLayout(WorkspaceLayout::StackedSplit);
+        setWorkspaceLayout(static_cast<WorkspaceLayout>(qBound(0, m_prefs.recordLayoutIndex, 2)));
     }
     if (curTake) {
+        QString resolvedPath;
+        qint64 durMs = 0;
+        m_sessionManager->loadTakeAudio(m_currentSession.id, *curTake, m_currentAudioPcm, durMs, &resolvedPath);
+        curTake->durationMs = durMs;
+        m_currentSession.durationMs = durMs;
+        m_currentSession.segments = curTake->segments;
         m_sentenceListView->setSegments(curTake->segments);
-        m_waveformWidget->setAudioData(m_currentAudioPcm, curTake->durationMs);
+        m_waveformWidget->setAudioData(m_currentAudioPcm, durMs);
         m_waveformWidget->setSegments(curTake->segments);
-        QString takePath = m_sessionManager->getTakeAudioPath(m_currentSession.id, curTake->audioFileName);
-        m_player->setSource(QFile::exists(takePath) ? takePath : QString());
-        m_recordingTimeLabel->setText(formatTime(curTake->durationMs));
+        m_player->setSource((!resolvedPath.isEmpty() && QFile::exists(resolvedPath)) ? resolvedPath : QString());
+        m_recordingTimeLabel->setText(formatTime(durMs));
     } else {
-        m_sentenceListView->setSegments(m_currentSession.segments);
-        m_waveformWidget->setAudioData(m_currentAudioPcm, m_currentSession.durationMs);
-        m_waveformWidget->setSegments(m_currentSession.segments);
-        QString audioPath = m_sessionManager->getAudioPath(m_currentSession.id);
-        m_player->setSource(QFile::exists(audioPath) ? audioPath : QString());
-        m_recordingTimeLabel->setText(formatTime(m_currentSession.durationMs));
+        m_currentAudioPcm.clear();
+        m_sentenceListView->setSegments({});
+        m_waveformWidget->setAudioData({}, 0);
+        m_waveformWidget->setSegments({});
+        m_player->setSource(QString());
+        m_recordingTimeLabel->setText("00:00.0");
     }
 }
 
@@ -2030,8 +2703,9 @@ void MainWindow::updateTakesUi() {
     m_takeCombo->clear();
     for (int i = 0; i < m_currentSession.takes.size(); ++i) {
         const auto &take = m_currentSession.takes[i];
-        QString label = QString("%1 (%2)").arg(take.name, formatTime(take.durationMs));
-        m_takeCombo->addItem(label, i);
+        QString tag = m_sessionManager->isConversationTake(take) ? tr(" · Conv") : QString();
+        QString label = QString("%1%2 (%3)").arg(take.name, tag, formatTime(take.durationMs));
+        m_takeCombo->addItem(label, take.id);
     }
     if (m_currentSession.currentTakeIndex >= 0 && m_currentSession.currentTakeIndex < m_takeCombo->count()) {
         m_takeCombo->setCurrentIndex(m_currentSession.currentTakeIndex);
@@ -2048,30 +2722,43 @@ void MainWindow::updateTakesUi() {
 }
 
 void MainWindow::onTakeSelected(int index) {
-    if (index < 0 || index >= m_currentSession.takes.size()) return;
-    if (index == m_currentSession.currentTakeIndex && !m_currentAudioPcm.empty()) return;
+    if (index < 0 || !m_takeCombo || index >= m_takeCombo->count()) return;
+    const QString takeId = m_takeCombo->itemData(index).toString();
+    const int targetIdx = m_currentSession.indexOfTakeId(takeId);
+    if (targetIdx < 0 || targetIdx == m_currentSession.currentTakeIndex) return;
 
-    m_currentSession.currentTakeIndex = index;
+    if (!confirmLeaveActiveWork(tr("switch takes"))) {
+        m_takeCombo->blockSignals(true);
+        m_takeCombo->setCurrentIndex(m_currentSession.currentTakeIndex);
+        m_takeCombo->blockSignals(false);
+        return;
+    }
+
+    if (m_convController && m_convController->isTakeOpen()) {
+        m_convController->closeTake();
+    }
+    m_currentSession.currentTakeIndex = targetIdx;
     auto *take = m_currentSession.currentTake();
     if (take && m_sessionManager->isConversationTake(*take)) {
+        m_currentSession.lastConversationTakeId = take->id;
         m_currentAudioPcm.clear();
         openActiveConversationTake();
         statusBar()->showMessage(tr("Active conversation take: %1").arg(take->name), 2000);
         return;
     }
     if (m_currentLayout == WorkspaceLayout::Conversation) {
-        setWorkspaceLayout(WorkspaceLayout::StackedSplit);
+        setWorkspaceLayout(static_cast<WorkspaceLayout>(qBound(0, m_prefs.recordLayoutIndex, 2)));
     }
     if (take) {
-        QString takePath = m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName);
-        if (QFile::exists(takePath)) {
-            uint32_t dur = 0;
-            AudioUtils::loadWavToMono16k(takePath, m_currentAudioPcm, dur);
-            m_currentSession.durationMs = dur;
-            take->durationMs = dur;
-            m_waveformWidget->setAudioData(m_currentAudioPcm, dur);
-            m_player->setSource(takePath);
-            m_recordingTimeLabel->setText(formatTime(dur));
+        m_currentSession.lastRecordTakeId = take->id;
+        QString resolvedPath;
+        qint64 durMs = 0;
+        if (m_sessionManager->loadTakeAudio(m_currentSession.id, *take, m_currentAudioPcm, durMs, &resolvedPath)) {
+            m_currentSession.durationMs = durMs;
+            take->durationMs = durMs;
+            m_waveformWidget->setAudioData(m_currentAudioPcm, durMs);
+            m_player->setSource(resolvedPath);
+            m_recordingTimeLabel->setText(formatTime(durMs));
         } else {
             m_currentAudioPcm.clear();
             m_currentSession.durationMs = 0;
@@ -2088,7 +2775,9 @@ void MainWindow::onTakeSelected(int index) {
 }
 
 void MainWindow::onNewTakeClicked() {
+    if (!confirmLeaveActiveWork(tr("create a new take"))) return;
     auto &newTake = m_currentSession.addNewTake();
+    m_currentSession.lastRecordTakeId = newTake.id;
     m_currentAudioPcm.clear();
     m_currentSession.durationMs = 0;
     m_currentSession.segments.clear();
@@ -2100,7 +2789,10 @@ void MainWindow::onNewTakeClicked() {
     m_player->setSource(QString());
     m_recordingTimeLabel->setText("00:00.0");
 
-    m_sessionManager->saveSession(m_currentSession);
+    QString err;
+    if (!m_sessionManager->saveSessionMetadataAndNote(m_currentSession, &err)) {
+        QMessageBox::warning(this, tr("Save Failed"), err);
+    }
     updateTakesUi();
     statusBar()->showMessage(tr("Created %1. Ready to record.").arg(newTake.name), 3000);
 }
@@ -2110,6 +2802,12 @@ void MainWindow::onDeleteTakeClicked() {
     auto *take = m_currentSession.currentTake();
     if (!take) return;
 
+    if (m_recorder && m_recorder->state() != AudioRecorder::State::Stopped &&
+        m_recorder->captureTakeId() == take->id) {
+        QMessageBox::warning(this, tr("Take In Use"), tr("Stop recording before deleting this take."));
+        return;
+    }
+
     auto reply = QMessageBox::question(
         this, tr("Delete Take"),
         tr("Are you sure you want to delete '%1'?").arg(take->name),
@@ -2117,46 +2815,31 @@ void MainWindow::onDeleteTakeClicked() {
     );
     if (reply != QMessageBox::Yes) return;
 
+    const QString deletedId = take->id;
     if (m_sessionManager->isConversationTake(*take)) {
         if (m_convController) m_convController->closeTake();
-        QString convDir = m_sessionManager->getConversationDirectory(m_currentSession.id, take->conversationRef);
-        if (!convDir.isEmpty() && QDir(convDir).exists()) {
-            QDir(convDir).removeRecursively();
+        const QString convRoot = QDir(m_sessionManager->getConversationsRoot(m_currentSession.id)).canonicalPath();
+        const QString convDir = m_sessionManager->getConversationDirectory(m_currentSession.id, take->conversationRef);
+        const QString canonDir = QDir(convDir).canonicalPath();
+        if (!convRoot.isEmpty() && !canonDir.isEmpty() && canonDir.startsWith(convRoot + QLatin1Char('/'))) {
+            QDir(canonDir).removeRecursively();
         }
+        if (m_currentSession.lastConversationTakeId == deletedId) m_currentSession.lastConversationTakeId.clear();
         statusBar()->showMessage(tr("Conversation take deleted (previously exported copies remain)."), 4000);
     } else {
-        QString takePath = m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName);
-        if (QFile::exists(takePath)) {
-            QFile::remove(takePath);
+        const QString takesRoot = QDir(m_sessionManager->getTakesDirectory(m_currentSession.id)).canonicalPath();
+        const QString takePath = m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName);
+        const QString canonPath = QFileInfo(takePath).canonicalFilePath();
+        if (!takesRoot.isEmpty() && !canonPath.isEmpty() && canonPath.startsWith(takesRoot + QLatin1Char('/'))) {
+            QFile::remove(canonPath);
         }
+        if (m_currentSession.lastRecordTakeId == deletedId) m_currentSession.lastRecordTakeId.clear();
     }
 
     m_currentSession.removeTake(m_currentSession.currentTakeIndex);
-    m_sessionManager->saveSession(m_currentSession);
+    m_sessionManager->saveSessionMetadataAndNote(m_currentSession);
     updateTakesUi();
-
-    auto *newActive = m_currentSession.currentTake();
-    if (newActive) {
-        QString path = m_sessionManager->getTakeAudioPath(m_currentSession.id, newActive->audioFileName);
-        if (QFile::exists(path)) {
-            uint32_t dur = 0;
-            AudioUtils::loadWavToMono16k(path, m_currentAudioPcm, dur);
-            m_currentSession.durationMs = dur;
-            m_waveformWidget->setAudioData(m_currentAudioPcm, dur);
-            m_player->setSource(path);
-            m_recordingTimeLabel->setText(formatTime(dur));
-        } else {
-            m_currentAudioPcm.clear();
-            m_currentSession.durationMs = 0;
-            m_waveformWidget->setAudioData({}, 0);
-            m_player->stop();
-            m_player->setSource(QString());
-            m_recordingTimeLabel->setText("00:00");
-        }
-        m_currentSession.segments = newActive->segments;
-        m_sentenceListView->setSegments(newActive->segments);
-        m_waveformWidget->setSegments(newActive->segments);
-    }
+    loadCurrentSessionData();
     statusBar()->showMessage(tr("Take deleted."), 2000);
 }
 
@@ -2253,6 +2936,11 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
 
 void MainWindow::resizeEvent(QResizeEvent *event) {
     QMainWindow::resizeEvent(event);
+    // R7: auto-collapse sessions sidebar when window width < 960 px so Conversation chat stays spacious
+    if (event->size().width() < 960 && m_currentLayout == WorkspaceLayout::Conversation &&
+        m_sidebarWidget && m_sidebarWidget->isVisible()) {
+        m_sidebarWidget->setVisible(false);
+    }
     if (m_flowContainer) {
         m_flowContainer->updateGeometry();
     }
@@ -2271,21 +2959,42 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+    // Save dirty note/title safely before shutdown
+    saveDirtyCurrentSession(false);
+
+    if (m_recordSonioxActive) {
+        stopRecordSonioxNow(QStringLiteral("app_exit"));
+    }
+    if (m_recorder && m_recorder->state() != AudioRecorder::State::Stopped) {
+        if (m_recorder->captureMode() == AudioRecorder::CaptureMode::LegacyRecord) {
+            auto *take = m_currentSession.findTakeById(m_recorder->captureTakeId());
+            const QString path = (take && !take->audioFileName.isEmpty())
+                ? m_sessionManager->getTakeAudioPath(m_currentSession.id, take->audioFileName) : QString();
+            m_recorder->stopRecording(path);
+        } else {
+            m_recorder->stopRecording();
+        }
+    }
+
+    // R2: NEVER call pauseAll on sealed, paused, or idle takes!
     if (m_convController) {
-        m_convController->pauseAll(QStringLiteral("app_exit"));
+        if (m_convController->hasAnyActiveActivity()) {
+            m_convController->pauseAll(QStringLiteral("app_exit"));
+        }
         m_convController->closeTake();
     }
     QMainWindow::closeEvent(event);
 }
 
 // -----------------------------------------------------------------------------
-// V2 Conversation Subsystem
+// V2/V4 Conversation Subsystem (Phase 2 & Phase 3 — explicit hooks, no stateChanged loop!)
 // -----------------------------------------------------------------------------
 
 void MainWindow::setupConversationSubsystem() {
     m_budgetController = new OratoV2::BudgetController(m_sessionManager->getAppLedgerPath(), nullptr, this);
     m_resourceMonitor = new OratoV2::ResourceMonitor(this);
     m_convController = new OratoV2::ConversationController(m_budgetController, m_resourceMonitor, nullptr, this);
+    m_convController->setSettings(m_prefs.toConversationSettings());
 
     m_sophonClient = new OratoV2::SophonClient(m_budgetController, nullptr, this);
     m_sonioxClient = new OratoV2::SonioxClient(nullptr, this);
@@ -2295,11 +3004,89 @@ void MainWindow::setupConversationSubsystem() {
     m_convController->setCaptionsAdapter(m_sonioxClient);
     m_convController->setTextAdapter(m_openRouterClient);
 
-    // Bridge AudioRecorder raw stream block -> ConversationController ONLY in conversation mode
+    // Phase 2 (R3): Single explicit capture/voice/captions hooks — mic confirmed BEFORE paid sockets!
+    m_convController->setCaptureHooks(
+        [this](const QString &takeId, QString *errorOut) -> bool {
+            if (m_recorder->state() != AudioRecorder::State::Stopped &&
+                m_recorder->captureMode() == AudioRecorder::CaptureMode::Conversation) {
+                return true;
+            }
+            QAudioDevice dev = m_inputDeviceCombo ? m_inputDeviceCombo->currentData().value<QAudioDevice>() : QAudioDevice();
+            m_recorder->setConversationMode(true);
+            if (!m_recorder->startRecording(dev, false, AudioRecorder::CaptureMode::Conversation, takeId, 0)) {
+                m_recorder->setConversationMode(false);
+                if (errorOut) *errorOut = tr("Could not open microphone capture.");
+                return false;
+            }
+            return true;
+        },
+        [this](const QString &) {
+            if (m_recorder->captureMode() == AudioRecorder::CaptureMode::Conversation &&
+                m_recorder->state() != AudioRecorder::State::Stopped) {
+                m_recorder->stopRecording();
+                m_recorder->setConversationMode(false);
+            }
+        }
+    );
+
+    m_convController->setVoiceStartHook(
+        [this](quint64 voiceGen, const QString &epochId, const QString &takeId,
+               const OratoV2::ResumeSelection &, const QString &reservationId, QString *errorOut) -> bool {
+            const QString key = OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::Sophon);
+            if (key.isEmpty()) {
+                if (errorOut) *errorOut = tr("Missing Sophon API key (Settings → Cloud & Privacy).");
+                return false;
+            }
+            m_sophonClient->setTrackWriter(m_convController->writer());
+            m_sophonClient->setAudioQueue(m_convController->fanout() ? m_convController->fanout()->sophonQueue() : nullptr);
+            auto cfg = m_convController->settings();
+            OratoV2::SophonConfig scfg;
+            scfg.endpoint = cfg.sophonEndpoint;
+            scfg.model = cfg.sophonModel;
+            scfg.voice = cfg.sophonVoice;
+            scfg.instructions = cfg.sophonInstructions;
+            if (!m_sophonClient->connectSession(voiceGen, epochId, takeId, scfg, key, reservationId)) {
+                if (errorOut) *errorOut = m_sophonClient->lastError();
+                return false;
+            }
+            return true;
+        }
+    );
+
+    m_convController->setCaptionsStartHook(
+        [this](quint64 captionsGen, const QString &epochId, const QString &,
+               const OratoV2::ResumeSelection &, const QString &, QString *errorOut) -> bool {
+            const QString key = OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::Soniox);
+            if (key.isEmpty()) {
+                if (errorOut) *errorOut = tr("Missing Soniox API key (Settings → Cloud & Privacy).");
+                return false;
+            }
+            m_sonioxClient->setTrackWriter(m_convController->writer());
+            m_sonioxClient->setAudioQueue(m_convController->fanout() ? m_convController->fanout()->sonioxQueue() : nullptr);
+            m_sonioxClient->setEpochStartTakeUs(m_convController->currentTakeUs());
+            auto cfg = m_convController->settings();
+            OratoV2::SonioxConfig xcfg;
+            xcfg.endpoint = cfg.sonioxEndpoint;
+            xcfg.model = cfg.sonioxModel;
+            xcfg.languageHints = cfg.sonioxLanguageHints;
+            xcfg.vocabulary = cfg.sonioxVocabulary;
+            if (!m_sonioxClient->connectSession(captionsGen, epochId, xcfg, key)) {
+                if (errorOut) *errorOut = m_sonioxClient->lastError();
+                return false;
+            }
+            return true;
+        }
+    );
+
+    // Bridge AudioRecorder raw stream block -> Conversation OR Record Soniox ONLY (never both!)
     connect(m_recorder, &AudioRecorder::rawBlockCaptured, this,
-            [this](const QByteArray &pcm, const OratoV2::AudioFormatSpec &fmt, qint64 monoUs) {
-        if (m_convController && m_convController->isTakeOpen() && m_convController->isRecordingLocally()) {
-            m_convController->onRawMicBlock(pcm, fmt, monoUs);
+            [this](const QByteArray &pcm, const OratoV2::AudioFormatSpec &fmt, qint64 monoUs, bool hasSignal) {
+        if (m_recorder->captureMode() == AudioRecorder::CaptureMode::Conversation) {
+            if (m_convController && m_convController->isTakeOpen() && m_convController->isRecordingLocally()) {
+                m_convController->onRawMicBlock(pcm, fmt, monoUs, hasSignal);
+            }
+        } else if (m_recordSonioxActive && m_recordFanout) {
+            m_recordFanout->pushMicBlock(pcm, fmt, monoUs);
         }
     });
 
@@ -2308,10 +3095,17 @@ void MainWindow::setupConversationSubsystem() {
         m_sophonClient->disconnectImmediately(reason);
         m_sonioxClient->disconnectImmediately(reason);
         m_openRouterClient->abortActive();
-        if (m_recorder->isConversationMode() && m_recorder->state() != AudioRecorder::State::Stopped) {
+        if (m_recorder->captureMode() == AudioRecorder::CaptureMode::Conversation &&
+            m_recorder->state() != AudioRecorder::State::Stopped) {
             m_recorder->stopRecording();
             m_recorder->setConversationMode(false);
         }
+    });
+    // Phase 2: stopCloud keeps local AudioRecorder running!
+    connect(m_convController, &OratoV2::ConversationController::stopCloudAdaptersRequested, this, [this](const QString &reason) {
+        m_sophonClient->disconnectImmediately(reason);
+        m_sonioxClient->disconnectImmediately(reason);
+        m_openRouterClient->abortActive();
     });
     connect(m_convController, &OratoV2::ConversationController::stopVoiceAdapterRequested, this, [this](const QString &reason) {
         m_sophonClient->disconnectImmediately(reason);
@@ -2326,44 +3120,90 @@ void MainWindow::setupConversationSubsystem() {
         m_openRouterClient->abortActive();
     });
 
-    // Connect adapter callbacks (all strictly fenced by runGeneration inside ConversationController!)
-    connect(m_sophonClient, &OratoV2::SophonClient::disconnected, this, [this](quint64, const QString &, const QString &) {
-        m_convController->notifyRemoteServiceClosed(OratoV2::ServiceKind::SophonVoice);
+    // Sophon callbacks (fenced by voiceGen inside ConversationController — R4 & R6!)
+    connect(m_sophonClient, &OratoV2::SophonClient::sessionUpdated, this, [this](quint64 gen, const QString &ep) {
+        if (gen == m_convController->voiceGeneration()) {
+            m_convController->notifyServiceReady(OratoV2::ServiceKind::SophonVoice, ep);
+        }
+    });
+    // Also mark Ready when a server replies without emitting session.updated explicitly
+    connect(m_sophonClient, &OratoV2::SophonClient::responseCreated, this, [this](quint64 gen, const QString &) {
+        if (gen == m_convController->voiceGeneration() &&
+            m_convController->voiceState() == OratoV2::ServiceState::Starting) {
+            m_convController->notifyServiceReady(OratoV2::ServiceKind::SophonVoice);
+        }
+    });
+    connect(m_sophonClient, &OratoV2::SophonClient::errorOccurred, this, [this](quint64 gen, const QString &err) {
+        m_convController->notifyServiceError(OratoV2::ServiceKind::SophonVoice, gen, err);
+    });
+    connect(m_sophonClient, &OratoV2::SophonClient::disconnected, this, [this](quint64 gen, const QString &, const QString &) {
+        if (gen == m_convController->voiceGeneration()) {
+            m_convController->notifyRemoteServiceClosed(OratoV2::ServiceKind::SophonVoice);
+        }
     });
     connect(m_sophonClient, &OratoV2::SophonClient::assistantAudioDelta, this,
             [this](quint64 gen, const QString &rid, const QString &ep, const QByteArray &pcm,
                    const OratoV2::AudioFormatSpec &fmt, qint64 rxUs, int seq) {
         m_convController->onAssistantAudioChunk(gen, rid, ep, pcm, fmt, rxUs, seq);
     });
+    connect(m_sophonClient, &OratoV2::SophonClient::assistantAudioCompleted, this,
+            [this](quint64 gen, const QString &rid) {
+        m_convController->onAssistantAudioDone(gen, rid);
+    });
     connect(m_sophonClient, &OratoV2::SophonClient::assistantTranscriptDelta, this,
             [this](quint64 gen, const QString &rid, const QString &text, bool isFinal) {
-        if (isFinal) m_convController->onFinalCaption(gen, rid, OratoV2::SpeakerRole::Assistant, 0, 0, text, QStringLiteral("sophon"), -1.0, QString(), OratoV2::TimingQuality::PlayheadEstimated, {}, QString(), rid);
-        else m_convController->onDraftCaption(gen, rid, OratoV2::SpeakerRole::Assistant, 0, 0, text, QStringLiteral("sophon"), QString(), QString(), rid);
+        if (isFinal) {
+            m_convController->onFinalCaption(gen, rid, OratoV2::SpeakerRole::Assistant, 0, 0, text,
+                                             QStringLiteral("sophon"), -1.0, QString(),
+                                             OratoV2::TimingQuality::PlayheadEstimated, {}, QString(), rid);
+        } else {
+            m_convController->onDraftCaption(gen, rid, OratoV2::SpeakerRole::Assistant, 0, 0, text,
+                                             QStringLiteral("sophon"), QString(), QString(), rid);
+        }
+    });
+    connect(m_sophonClient, &OratoV2::SophonClient::responseCompleted, this,
+            [this](quint64 gen, const QString &rid) {
+        m_convController->onAssistantResponseDone(gen, rid);
     });
     connect(m_sophonClient, &OratoV2::SophonClient::assistantCancelled, this,
             [this](quint64 gen, const QString &rid, qint64 consumed) {
-        m_convController->onAssistantCancel(gen, rid, consumed, true);
+        m_convController->onAssistantCancel(gen, rid, consumed, consumed < 0);
     });
     connect(m_sophonClient, &OratoV2::SophonClient::networkBytesTransferred, m_resourceMonitor, &OratoV2::ResourceMonitor::addNetworkBytes);
 
-    connect(m_sonioxClient, &OratoV2::SonioxClient::disconnected, this, [this](quint64, const QString &, const QString &) {
-        m_convController->notifyRemoteServiceClosed(OratoV2::ServiceKind::SonioxCaptions);
+    // Soniox callbacks (fenced by captionsGen inside ConversationController — R4!)
+    connect(m_sonioxClient, &OratoV2::SonioxClient::connected, this, [this](quint64 gen, const QString &ep) {
+        if (gen == m_convController->captionsGeneration()) {
+            m_convController->notifyServiceReady(OratoV2::ServiceKind::SonioxCaptions, ep);
+        }
+    });
+    connect(m_sonioxClient, &OratoV2::SonioxClient::errorOccurred, this, [this](quint64 gen, const QString &err) {
+        m_convController->notifyServiceError(OratoV2::ServiceKind::SonioxCaptions, gen, err);
+    });
+    connect(m_sonioxClient, &OratoV2::SonioxClient::disconnected, this, [this](quint64 gen, const QString &, const QString &) {
+        if (gen == m_convController->captionsGeneration()) {
+            m_convController->notifyRemoteServiceClosed(OratoV2::ServiceKind::SonioxCaptions);
+        }
     });
     connect(m_sonioxClient, &OratoV2::SonioxClient::draftCaptionUpdated, this,
             [this](quint64 gen, const QString &cid, qint64 s, qint64 e, const QString &txt, const QString &lang, const QString &ep) {
         m_convController->onDraftCaption(gen, cid, OratoV2::SpeakerRole::Me, s, e, txt, QStringLiteral("soniox"), lang, ep);
     });
     connect(m_sonioxClient, &OratoV2::SonioxClient::finalCaptionCommitted, this,
-            [this](quint64 gen, const QString &cid, qint64 s, qint64 e, const QString &txt, double conf, const QString &lang, const QList<OratoV2::WordTiming> &words, const QString &ep) {
-        m_convController->onFinalCaption(gen, cid, OratoV2::SpeakerRole::Me, s, e, txt, QStringLiteral("soniox"), conf, lang, OratoV2::TimingQuality::AsrEstimate, words, ep);
+            [this](quint64 gen, const QString &cid, qint64 s, qint64 e, const QString &txt, double conf,
+                   const QString &lang, const QList<OratoV2::WordTiming> &words, const QString &ep) {
+        m_convController->onFinalCaption(gen, cid, OratoV2::SpeakerRole::Me, s, e, txt,
+                                         QStringLiteral("soniox"), conf, lang,
+                                         OratoV2::TimingQuality::AsrEstimate, words, ep);
     });
     connect(m_sonioxClient, &OratoV2::SonioxClient::networkBytesTransferred, m_resourceMonitor, &OratoV2::ResourceMonitor::addNetworkBytes);
 
+    // OpenRouter callbacks (fenced by textGen!)
     connect(m_openRouterClient, &OratoV2::OpenRouterClient::chatStreamStarted, m_convController, &OratoV2::ConversationController::onTextStreamStarted);
     connect(m_openRouterClient, &OratoV2::OpenRouterClient::chatStreamDelta, m_convController, &OratoV2::ConversationController::onTextStreamDelta);
     connect(m_openRouterClient, &OratoV2::OpenRouterClient::chatStreamFinished, m_convController, &OratoV2::ConversationController::onTextStreamFinished);
     connect(m_openRouterClient, &OratoV2::OpenRouterClient::feedbackReady, this, [this](quint64 gen, const OratoV2::FeedbackRun &run) {
-        if (gen != m_convController->runGeneration()) return;
+        if (gen != m_convController->textGeneration()) return;
         m_convController->timeline()->addFeedbackRun(run);
         if (m_convController->writer()) m_convController->timeline()->persistToWriter(m_convController->writer());
         statusBar()->showMessage(tr("Feedback received and validated (%1 item(s)).").arg(run.items.size()), 4000);
@@ -2373,42 +3213,9 @@ void MainWindow::setupConversationSubsystem() {
     });
     connect(m_openRouterClient, &OratoV2::OpenRouterClient::networkBytesTransferred, m_resourceMonitor, &OratoV2::ResourceMonitor::addNetworkBytes);
 
-    // Start local mic or cloud adapters only when ConversationController explicitly transitions to Live
-    connect(m_convController, &OratoV2::ConversationController::stateChanged, this, [this]() {
-        if (m_convController->isRecordingLocally() && m_recorder->state() != AudioRecorder::State::Recording) {
-            QAudioDevice dev = m_inputDeviceCombo ? m_inputDeviceCombo->currentData().value<QAudioDevice>() : QAudioDevice();
-            m_recorder->setConversationMode(true);
-            m_recorder->startRecording(dev, false);
-        } else if (!m_convController->isRecordingLocally() && m_recorder->isConversationMode() &&
-                   m_recorder->state() != AudioRecorder::State::Stopped) {
-            m_recorder->stopRecording();
-            m_recorder->setConversationMode(false);
-        }
-        // Connect Sophon / Soniox ONLY if explicitly enabled by Resume -> Start
-        if (m_convController->isVoiceConnected() && !m_sophonClient->isConnected()) {
-            m_sophonClient->setTrackWriter(m_convController->writer());
-            m_sophonClient->setAudioQueue(m_convController->fanout() ? m_convController->fanout()->sophonQueue() : nullptr);
-            auto cfg = m_convController->settings();
-            OratoV2::SophonConfig scfg;
-            scfg.endpoint = cfg.sophonEndpoint; scfg.model = cfg.sophonModel; scfg.voice = cfg.sophonVoice;
-            scfg.instructions = cfg.sophonInstructions;
-            m_sophonClient->connectSession(m_convController->runGeneration(), OratoV2::newId("ep"),
-                                           m_convController->takeId(), scfg,
-                                           OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::Sophon));
-        }
-        if (m_convController->isCaptionsConnected() && !m_sonioxClient->isConnected()) {
-            m_sonioxClient->setTrackWriter(m_convController->writer());
-            m_sonioxClient->setAudioQueue(m_convController->fanout() ? m_convController->fanout()->sonioxQueue() : nullptr);
-            auto cfg = m_convController->settings();
-            OratoV2::SonioxConfig xcfg;
-            xcfg.endpoint = cfg.sonioxEndpoint; xcfg.model = cfg.sonioxModel;
-            xcfg.languageHints = cfg.sonioxLanguageHints; xcfg.vocabulary = cfg.sonioxVocabulary;
-            m_sonioxClient->connectSession(m_convController->runGeneration(), OratoV2::newId("ep"),
-                                           xcfg, OratoV2::SecretStore::getKey(OratoV2::SecretStore::Provider::Soniox));
-        }
-    });
-
-    m_resourceMonitor->start(2500);
+    if (!m_testMode) {
+        m_resourceMonitor->start(2500);
+    }
 }
 
 bool MainWindow::isTextInputFocused() const {
@@ -2416,28 +3223,93 @@ bool MainWindow::isTextInputFocused() const {
     return qobject_cast<QLineEdit*>(fw) || qobject_cast<QPlainTextEdit*>(fw) || qobject_cast<QTextEdit*>(fw);
 }
 
-void MainWindow::onOpenConversationMode() {
-    auto *cur = m_currentSession.currentTake();
-    if (!cur || !m_sessionManager->isConversationTake(*cur)) {
-        onNewConversationTake();
-    } else {
-        openActiveConversationTake();
+void MainWindow::onSwitchToRecordMode() {
+    if (m_currentLayout != WorkspaceLayout::Conversation) return;
+    if (!confirmLeaveActiveWork(tr("switch to Record"))) return;
+    if (!saveDirtyCurrentSession(true)) return;
+
+    if (m_convController && m_convController->isTakeOpen()) {
+        m_convController->closeTake();
     }
+
+    int targetIdx = -1;
+    if (!m_currentSession.lastRecordTakeId.isEmpty()) {
+        targetIdx = m_currentSession.indexOfTakeId(m_currentSession.lastRecordTakeId);
+    }
+    if (targetIdx < 0) {
+        for (int i = 0; i < m_currentSession.takes.size(); ++i) {
+            if (!m_sessionManager->isConversationTake(m_currentSession.takes[i])) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+    if (targetIdx >= 0) {
+        m_currentSession.currentTakeIndex = targetIdx;
+        updateTakesUi();
+        loadCurrentSessionData();
+    }
+    setWorkspaceLayout(static_cast<WorkspaceLayout>(qBound(0, m_prefs.recordLayoutIndex, 2)));
+}
+
+void MainWindow::onOpenConversationMode() {
+    if (m_currentLayout == WorkspaceLayout::Conversation) return;
+    if (!confirmLeaveActiveWork(tr("switch to Conversation"))) return;
+    if (!saveDirtyCurrentSession(true)) return;
+
+    // Remember current Record take
+    if (auto *cur = m_currentSession.currentTake(); cur && !m_sessionManager->isConversationTake(*cur)) {
+        m_currentSession.lastRecordTakeId = cur->id;
+    }
+
+    int convIdx = -1;
+    if (!m_currentSession.lastConversationTakeId.isEmpty()) {
+        convIdx = m_currentSession.indexOfTakeId(m_currentSession.lastConversationTakeId);
+        if (convIdx >= 0 && !m_sessionManager->isConversationTake(m_currentSession.takes[convIdx])) {
+            convIdx = -1;
+        }
+    }
+    if (convIdx >= 0) {
+        m_currentSession.currentTakeIndex = convIdx;
+        updateTakesUi();
+        openActiveConversationTake();
+    } else {
+        // Phase 5: Show quiet setup screen WITHOUT creating any take, directory, or socket!
+        setWorkspaceLayout(WorkspaceLayout::Conversation);
+        if (m_convWorkspace) m_convWorkspace->showSetupScreen(m_currentSession.language);
+    }
+}
+
+QString MainWindow::ensureConversationTakeForAction() {
+    if (m_convController && m_convController->isTakeOpen()) {
+        return m_convController->takeId();
+    }
+    if (m_currentSession.id.isEmpty()) onNewSession();
+    bool savedOk = false;
+    auto nt = m_sessionManager->createConversationTake(m_currentSession, QString(), QString(), &savedOk);
+    Q_UNUSED(savedOk);
+    m_currentSession.lastConversationTakeId = nt.id;
+    updateTakesUi();
+    openActiveConversationTake();
+    return nt.takeUuid.isEmpty() ? nt.id : nt.takeUuid;
 }
 
 void MainWindow::onNewConversationTake() {
     if (m_currentSession.id.isEmpty()) onNewSession();
-    m_sessionManager->createConversationTake(m_currentSession, tr("Conversation Take %1").arg(m_currentSession.takes.size() + 1));
+    bool savedOk = false;
+    auto nt = m_sessionManager->createConversationTake(m_currentSession, QString(), QString(), &savedOk);
+    Q_UNUSED(savedOk);
+    m_currentSession.lastConversationTakeId = nt.id;
     updateTakesUi();
     openActiveConversationTake();
 }
 
 void MainWindow::onContinueInNewConversationTake(const QString &feedbackId, const QString &cueId) {
+    if (!confirmLeaveActiveWork(tr("start a new conversation take"))) return;
     QString parentId = m_convController ? m_convController->takeId() : QString();
-    QString label = feedbackId.isEmpty()
-        ? tr("Conversation Take %1").arg(m_currentSession.takes.size() + 1)
-        : tr("Retry (%1)").arg(cueId);
+    QString label = feedbackId.isEmpty() ? QString() : tr("Retry (%1)").arg(cueId);
     auto newTake = m_sessionManager->createConversationTake(m_currentSession, label, parentId);
+    m_currentSession.lastConversationTakeId = newTake.id;
     if (!feedbackId.isEmpty() && m_convController && m_convController->timeline()) {
         m_convController->timeline()->setFeedbackRetryTake(feedbackId, newTake.takeUuid);
         if (m_convController->writer()) m_convController->timeline()->persistToWriter(m_convController->writer());
@@ -2458,17 +3330,25 @@ void MainWindow::openActiveConversationTake() {
                                take->takeUuid.isEmpty() ? take->id : take->takeUuid,
                                m_currentSession.threadId, take->name, true);
     m_openRouterClient->setTrackWriter(m_convController->writer());
+    m_currentSession.lastConversationTakeId = take->id;
     setWorkspaceLayout(WorkspaceLayout::Conversation);
     if (m_convWorkspace) m_convWorkspace->reloadCurrentTake();
 }
 
 void MainWindow::onLoadOfflineDemo() {
+    if (!confirmLeaveActiveWork(tr("load the offline demo")) || !saveDirtyCurrentSession(true)) return;
+    // Phase 5: Always open an ISOLATED sample session so user's current session is untouched!
+    m_currentSession = m_sessionManager->createNewSession(tr("Offline Demo Sample"), QStringLiteral("de"));
+    m_currentAudioPcm.clear();
+    m_notesDirty = false;
+    m_titleDirty = false;
+    updateSessionList();
     onNewConversationTake();
+
     QString sessDir = m_sessionManager->sessionDirectory(m_currentSession.id);
     QString tmpFixture = sessDir + "/.demo_fixture_tmp";
     OratoV2::SecurityUtils::ensurePrivateDir(tmpFixture);
 
-    // Synthesize the exact deterministic 60s overlap fixture purely in C++ (no bundled handoff dir required!)
     const int micRate = 48000, replyRate = 24000, durSec = 60, peak = 6000;
     QByteArray micPcm(micRate * durSec * 2, 0);
     int16_t *mp = reinterpret_cast<int16_t*>(micPcm.data());
@@ -2513,7 +3393,7 @@ void MainWindow::onLoadOfflineDemo() {
     if (m_convController->loadSyntheticOverlapFixture(micPath, recPath, scenPath, &err)) {
         m_convController->addLocalNote(QStringLiteral("Ask why 'bin' goes last in this sentence."), 42'100'000, QStringLiteral("me-017"));
         m_convWorkspace->reloadCurrentTake();
-        statusBar()->showMessage(tr("Loaded 60s offline overlap demo: reply ends at 47.200s; 180ms tail kept in Received only."), 6000);
+        statusBar()->showMessage(tr("Loaded 60s offline overlap demo in sample session."), 6000);
     } else {
         QMessageBox::warning(this, tr("Demo Load Failed"), err);
     }
@@ -2527,21 +3407,55 @@ void MainWindow::onExportConversation() {
 
     auto opt = dlg.options();
     QString dest = dlg.destinationPath();
-    OratoV2::ExportResult res;
-    if (opt.level == OratoV2::ExportLevel::ThreadOnly) {
-        res = OratoV2::SessionExporter::exportThreadOnly(m_convController->sessionDirectory(), dest,
-                                                        m_currentSession.title, opt.includePrivateLocalNotes);
-    } else {
-        res = OratoV2::SessionExporter::exportTake(m_convController->sessionDirectory(),
-                                                   m_convController->takeDirectory(),
-                                                   m_currentSession.noteMarkdown, dest, opt);
-    }
-    if (res.ok) {
-        QMessageBox::information(this, tr("Export Complete"),
-                                 tr("Exported %1 file(s) to:\n%2").arg(res.writtenFiles.size()).arg(res.outputPath));
-    } else {
-        QMessageBox::warning(this, tr("Export Failed"), res.errorMessage);
-    }
+    const QString sessDir = m_convController->sessionDirectory();
+    const QString takeDir = m_convController->takeDirectory();
+    const QString noteMd = m_currentSession.noteMarkdown;
+    const QString title = m_currentSession.title;
+
+    // Phase 7: Run export off the GUI thread with cancelable progress dialog!
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    auto *pd = new QProgressDialog(tr("Exporting archive…"), tr("Cancel"), 0, 100, this);
+    pd->setWindowModality(Qt::WindowModal);
+    pd->setMinimumDuration(0);
+    pd->setAttribute(Qt::WA_DeleteOnClose, false);
+    QPointer<QProgressDialog> safePd(pd);
+    QPointer<MainWindow> safeSelf(this);
+    connect(pd, &QProgressDialog::canceled, this, [cancelFlag]() { cancelFlag->store(true); });
+
+    QThread *worker = QThread::create([safeSelf, opt, dest, sessDir, takeDir, noteMd, title, cancelFlag, safePd]() mutable {
+        opt.cancelFlag = cancelFlag.get();
+        opt.progressCb = [safePd](int pct, const QString &stage) {
+            if (!safePd) return;
+            QMetaObject::invokeMethod(safePd.data(), [safePd, pct, stage]() {
+                if (!safePd) return;
+                safePd->setValue(pct);
+                safePd->setLabelText(stage);
+            }, Qt::QueuedConnection);
+        };
+        OratoV2::ExportResult res;
+        if (opt.level == OratoV2::ExportLevel::ThreadOnly) {
+            res = OratoV2::SessionExporter::exportThreadOnly(sessDir, dest, title, opt.includePrivateLocalNotes, opt.redactLiterals);
+        } else {
+            res = OratoV2::SessionExporter::exportTake(sessDir, takeDir, noteMd, dest, opt);
+        }
+        if (safeSelf) {
+            QMetaObject::invokeMethod(safeSelf.data(), [safeSelf, safePd, res]() {
+                if (safePd) {
+                    safePd->hide();
+                    safePd->deleteLater();
+                }
+                if (!safeSelf) return;
+                if (res.ok) {
+                    QMessageBox::information(safeSelf.data(), tr("Export Complete"),
+                                             tr("Exported %1 file(s) to:\n%2").arg(res.writtenFiles.size()).arg(res.outputPath));
+                } else {
+                    QMessageBox::warning(safeSelf.data(), tr("Export Failed"), res.errorMessage);
+                }
+            }, Qt::QueuedConnection);
+        }
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
 }
 
 void MainWindow::onImportConversationArchive() {
@@ -2551,13 +3465,35 @@ void MainWindow::onImportConversationArchive() {
     }
     if (path.isEmpty()) return;
 
-    auto res = OratoV2::SessionImporter::importArchive(path, m_sessionManager->sessionsRootDirectory(), tr("[Imported]"));
-    if (res.ok) {
-        updateSessionList();
-        QMessageBox::information(this, tr("Import Complete"),
-                                 tr("Imported offline under new ID '%1' (%2 file(s) verified).\nSpending ledger was NOT modified.")
-                                     .arg(res.importedSessionId).arg(res.verifiedFiles.size()));
-    } else {
-        QMessageBox::warning(this, tr("Import Rejected"), res.errorMessage);
-    }
+    const QString rootDir = m_sessionManager->sessionsRootDirectory();
+    const QString prefix = tr("[Imported]");
+    auto *pd = new QProgressDialog(tr("Importing archive…"), QString(), 0, 0, this);
+    pd->setWindowModality(Qt::WindowModal);
+    pd->setCancelButton(nullptr);
+    pd->show();
+    QPointer<QProgressDialog> safePd(pd);
+    QPointer<MainWindow> safeSelf(this);
+
+    QThread *worker = QThread::create([safeSelf, path, rootDir, prefix, safePd]() {
+        auto res = OratoV2::SessionImporter::importArchive(path, rootDir, prefix);
+        if (safeSelf) {
+            QMetaObject::invokeMethod(safeSelf.data(), [safeSelf, safePd, res]() {
+                if (safePd) {
+                    safePd->hide();
+                    safePd->deleteLater();
+                }
+                if (!safeSelf) return;
+                if (res.ok) {
+                    safeSelf->updateSessionList();
+                    QMessageBox::information(safeSelf.data(), tr("Import Complete"),
+                                             tr("Imported offline under new ID '%1' (%2 file(s) verified).\nSpending ledger was NOT modified.")
+                                                 .arg(res.importedSessionId).arg(res.verifiedFiles.size()));
+                } else {
+                    QMessageBox::warning(safeSelf.data(), tr("Import Rejected"), res.errorMessage);
+                }
+            }, Qt::QueuedConnection);
+        }
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
 }

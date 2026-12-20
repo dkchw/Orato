@@ -38,12 +38,18 @@ public:
     // Mark the moment playback of a response starts on the take timeline clock
     void markPlaybackStarted(const QString &responseId, qint64 startedAtUs, qint64 sinkLatencyUs = 0);
 
+    // Update confirmed playback progress mid-stream without finalizing the response yet
+    void commitProgress(const QString &responseId, qint64 sinkFramesConsumedAtNativeRate, qint64 renderedStartUs = -1);
+
     // Commit exact frames confirmed played/consumed by the output sink (persisted to TrackKind::Rendered)
     PlayoutInterval finalizePlayback(const QString &responseId,
                                      qint64 sinkFramesConsumedAtNativeRate,
                                      qint64 renderedStartUs,
                                      bool uncertain = false,
                                      const QString &reason = QStringLiteral("completed"));
+
+    // Release in-memory PCM buffers once safely archived to disk & finalized (Phase 7 bounded memory!)
+    void releaseResponseBuffers(const QString &responseId);
 
     // Fence off a response immediately (Stop reply / server audio.cancelled / Pause all).
     // Purges pending unplayed audio, records exact played vs discarded frames.
@@ -87,6 +93,7 @@ private:
         int nextSeq = 0;
         bool fenced = false;
         bool finalized = false;
+        PlayoutInterval finalInterval;
     };
 
     QByteArray applyGain(const QByteArray &pcmBytes, const AudioFormatSpec &fmt, float gain) const;

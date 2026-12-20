@@ -15,11 +15,12 @@ Designed specifically for speech shadowing, language learning, pronunciation tra
   - **Input Source Selection**: Choose any audio device (microphones, USB headsets, line-in).
   - **Live VU Meter**: Real-time signal level monitoring with RMS and peak needle indicators.
 
-- 📐 **Flexible Workspace Layouts**:
-  - **Stacked Split (Transcript Under Note)**: View your Markdown notes on top with the transcribed sentence cards right beneath them, separated by a resizable divider.
-  - **Side-by-Side Split**: View notes on the left and transcript cards on the right.
-  - **Tabs Mode**: Focus on one workspace at a time (Sentences, Notes, TTS Studio, Models).
-  - Switch layouts instantly via the top layout buttons.
+- 📐 **Two Workspaces (`Record` vs `Conversation`)**:
+  - Shared session header with unclipped **Record** | **Conversation** toggle, take selector, **Settings**, and **Tools** menu.
+  - **Record** workspace keeps the recording toolbar, waveform inspector, Notes, Sentences, TTS Studio, and Whisper Models (with **Stacked Split**, **Side-by-Side Split**, or **Tabs** layouts).
+  - **Record Transcription options**: choose **Whisper · local after recording**, **Soniox · live cloud** (uploads new speech only on Append; **Stop cloud** keeps local capture running), **OpenRouter · cloud after recording** (`POST /api/v1/audio/transcriptions`, presets including `openai/whisper-large-v3-turbo` and `qwen/qwen3-asr-1.7b`, editable slug, live catalog refresh, `<=45s` chunking), or **Off**.
+  - **Conversation** workspace hides Record/Whisper controls, opens on a quiet setup screen without auto-creating takes/files/connections, and switches cleanly between **Chat**, **Audio**, and **Split** with auto-collapsing sidebar below `960 px` width.
+  - Consolidated **Settings** tabs: **Audio**, **Transcription**, **Voice & Speech**, **Cloud & Privacy** (Cancel leaves keyring untouched), **Usage & Limits**, and **Workspace** (dark/light theme, font scale).
 
 - 🗂️ **Session Management & Folder Access**:
   - Resizable left sidebar: Drag the divider to adjust sidebar width freely.

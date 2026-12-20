@@ -102,6 +102,8 @@ public:
     QString draftText() const { return m_composer->toPlainText(); }
     void setDraftText(const QString &t) { m_composer->setPlainText(t); }
     void setDestinationLabel(const QString &label);
+    void setSearchVisible(bool visible);
+    bool isSearchVisible() const;
     void highlightOverlappingCues(const QStringList &cueIds);
     void selectMessageById(const QString &msgId);
     void refreshFromMessages(const QList<ThreadMessage> &msgs);
@@ -126,6 +128,7 @@ private:
 
     ChatModel *m_model = nullptr;
     QListView *m_listView = nullptr;
+    QWidget *m_filterContainer = nullptr;
     QLineEdit *m_searchEdit = nullptr;
     QCheckBox *m_bookmarkFilter = nullptr;
     QComboBox *m_langFilter = nullptr;
@@ -134,15 +137,17 @@ private:
     bool m_followLive = true;
 
     // Context action bar for selected bubble
+    QWidget *m_actionBar = nullptr;
     QLabel *m_selLabel = nullptr;
     QPushButton *m_playBtn = nullptr;
-    QPushButton *m_exchangeBtn = nullptr;
-    QPushButton *m_loopBtn = nullptr;
-    QPushButton *m_inspectBtn = nullptr;
-    QPushButton *m_timelineBtn = nullptr;
     QPushButton *m_bookmarkBtn = nullptr;
-    QPushButton *m_editBtn = nullptr;
     QPushButton *m_reviewBtn = nullptr;
+    QPushButton *m_moreBtn = nullptr;
+    QAction *m_exchangeAct = nullptr;
+    QAction *m_loopAct = nullptr;
+    QAction *m_inspectAct = nullptr;
+    QAction *m_timelineAct = nullptr;
+    QAction *m_editAct = nullptr;
 
     // Multiline composer
     ComposerEdit *m_composer = nullptr;

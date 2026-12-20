@@ -69,29 +69,47 @@ bool WhisperWorker::loadModelIfNeeded() {
 }
 
 void WhisperWorker::processAudio(const std::vector<float> &pcmSamples) {
+    processAudioJob(pcmSamples, m_modelPath, m_language, m_translate, m_threads, QString(), 0);
+}
+
+void WhisperWorker::processAudioJob(const std::vector<float> &pcmSamples,
+                                    const QString &modelPath,
+                                    const QString &language,
+                                    bool translate,
+                                    int threads,
+                                    const QString &takeId,
+                                    int audioRevision) {
     m_abort.store(false);
+    // Snapshot job settings so UI edits never race an active Whisper run (Phase 4)
+    m_modelPath = modelPath;
     emit started();
     emit progress(5);
 
     if (pcmSamples.empty()) {
-        emit error(tr("Audio buffer is empty."));
+        const QString msg = tr("Audio buffer is empty.");
+        emit error(msg);
+        emit errorForTake(takeId, audioRevision, msg);
         return;
     }
 
     if (!loadModelIfNeeded()) {
+        emit errorForTake(takeId, audioRevision, tr("Failed to load Whisper model: %1").arg(modelPath));
         return;
     }
 
     emit progress(15);
+
+    // Keep UTF-8 bytes alive across whisper_full() (fixes dangling temporary pointer!)
+    const QByteArray langUtf8 = (language.isEmpty() ? QStringLiteral("auto") : language).toUtf8();
 
     whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     wparams.print_progress = false;
     wparams.print_special = false;
     wparams.print_realtime = false;
     wparams.print_timestamps = false;
-    wparams.translate = m_translate;
-    wparams.language = m_language.isEmpty() ? "auto" : m_language.toUtf8().constData();
-    wparams.n_threads = m_threads;
+    wparams.translate = translate;
+    wparams.language = langUtf8.constData();
+    wparams.n_threads = std::max(1, threads);
     wparams.audio_ctx = 0; // default
 
     emit progress(30);
@@ -99,12 +117,16 @@ void WhisperWorker::processAudio(const std::vector<float> &pcmSamples) {
     int result = whisper_full(m_ctx, wparams, pcmSamples.data(), static_cast<int>(pcmSamples.size()));
 
     if (m_abort.load()) {
-        emit error(tr("Transcription cancelled."));
+        const QString msg = tr("Transcription cancelled.");
+        emit error(msg);
+        emit errorForTake(takeId, audioRevision, msg);
         return;
     }
 
     if (result != 0) {
-        emit error(tr("Whisper processing failed with code %1").arg(result));
+        const QString msg = tr("Whisper processing failed with code %1").arg(result);
+        emit error(msg);
+        emit errorForTake(takeId, audioRevision, msg);
         return;
     }
 
@@ -131,6 +153,7 @@ void WhisperWorker::processAudio(const std::vector<float> &pcmSamples) {
 
     emit progress(100);
     emit finished(segments);
+    emit finishedForTake(takeId, audioRevision, segments);
 }
 
 // -----------------------------------------------------------------------------
@@ -156,11 +179,13 @@ WhisperEngine::WhisperEngine(QObject *parent)
         m_isRunning = false;
         emit transcriptionCompleted(segs);
     });
+    connect(m_worker, &WhisperWorker::finishedForTake, this, &WhisperEngine::transcriptionCompletedForTake);
 
     connect(m_worker, &WhisperWorker::error, this, [this](const QString &err) {
         m_isRunning = false;
         emit transcriptionFailed(err);
     });
+    connect(m_worker, &WhisperWorker::errorForTake, this, &WhisperEngine::transcriptionFailedForTake);
 
     m_workerThread.start();
 }
@@ -200,12 +225,20 @@ void WhisperEngine::preloadModel(const QString &modelPath) {
     }
 }
 
-void WhisperEngine::transcribe(const std::vector<float> &pcmSamples) {
+void WhisperEngine::transcribe(const std::vector<float> &pcmSamples,
+                               const QString &takeId,
+                               int audioRevision) {
     if (m_isRunning) return;
 
-    QMetaObject::invokeMethod(m_worker, "processAudio",
+    QMetaObject::invokeMethod(m_worker, "processAudioJob",
                              Qt::QueuedConnection,
-                             Q_ARG(std::vector<float>, pcmSamples));
+                             Q_ARG(std::vector<float>, pcmSamples),
+                             Q_ARG(QString, m_modelPath),
+                             Q_ARG(QString, m_language),
+                             Q_ARG(bool, m_translate),
+                             Q_ARG(int, m_threads),
+                             Q_ARG(QString, takeId),
+                             Q_ARG(int, audioRevision));
 }
 
 void WhisperEngine::cancel() {

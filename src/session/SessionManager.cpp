@@ -4,6 +4,8 @@
 #include "../conversation/TrackWriter.h"
 #include "../conversation/TimelineIndex.h"
 #include <QStandardPaths>
+#include <QCoreApplication>
+#include <QUuid>
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
@@ -17,15 +19,19 @@ SessionManager::SessionManager(QObject *parent)
 
 QString SessionManager::sessionsRootDirectory() const {
     QString dataDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (QStandardPaths::isTestModeEnabled() && !dataDir.isEmpty()) {
+        QDir().mkpath(dataDir);
+        return dataDir + "/sessions";
+    }
     if (dataDir.isEmpty() || !QDir(dataDir).exists()) {
-        // Fallback to standard XDG data directory
+        // Fallback to standard XDG data directory if legacy data already exists
         QString oratoDir = QDir::homePath() + "/.local/share/orato";
         QString recorderDir = QDir::homePath() + "/.local/share/recorder";
         if (QDir(oratoDir).exists()) {
             dataDir = oratoDir;
         } else if (QDir(recorderDir).exists()) {
             dataDir = recorderDir;
-        } else {
+        } else if (dataDir.isEmpty()) {
             dataDir = oratoDir;
         }
     }
@@ -74,7 +80,7 @@ bool SessionManager::isConversationTake(const SessionTake &take) const {
     return take.isConversation || !take.conversationRef.isEmpty();
 }
 
-SessionTake SessionManager::createConversationTake(SessionData &session, const QString &name, const QString &parentTakeId) {
+SessionTake SessionManager::createConversationTake(SessionData &session, const QString &name, const QString &parentTakeId, bool *savedOk) {
     QDateTime now = QDateTime::currentDateTimeUtc();
     if (session.threadId.isEmpty()) {
         session.threadId = OratoV2::newId("thread");
@@ -86,11 +92,16 @@ SessionTake SessionManager::createConversationTake(SessionData &session, const Q
     OratoV2::SecurityUtils::ensurePrivateDir(takeDir);
     OratoV2::SecurityUtils::ensurePrivateDir(sessionDirectory(session.id) + "/thread");
 
+    int convNum = 1;
+    for (const auto &existing : session.takes) {
+        if (isConversationTake(existing)) ++convNum;
+    }
+
     SessionTake t;
     t.id = takeUuid;
     t.takeUuid = takeUuid;
     t.parentTakeId = parentTakeId;
-    t.name = name.isEmpty() ? QString("Conversation Take %1").arg(session.takes.size() + 1) : name;
+    t.name = name.isEmpty() ? QString("Conversation Take %1").arg(convNum) : name;
     t.createdAt = now.toLocalTime();
     t.durationMs = 0;
     t.isConversation = true;
@@ -106,16 +117,18 @@ SessionTake SessionManager::createConversationTake(SessionData &session, const Q
     mf.title = t.name;
     mf.startUtc = now.toString(Qt::ISODateWithMs);
     mf.updatedUtc = mf.startUtc;
-    mf.status = QStringLiteral("paused");
+    mf.status = QStringLiteral("idle");
 
-    OratoV2::SecurityUtils::writeFileAtomic(
+    bool okMf = OratoV2::SecurityUtils::writeFileAtomic(
         takeDir + "/manifest.json",
         QJsonDocument(mf.toJson()).toJson(QJsonDocument::Indented),
         true);
 
     session.takes.append(t);
     session.currentTakeIndex = session.takes.size() - 1;
-    saveSession(session);
+    session.lastConversationTakeId = takeUuid;
+    bool okSave = saveSessionMetadataAndNote(session);
+    if (savedOk) *savedOk = okMf && okSave;
     return t;
 }
 
@@ -135,6 +148,54 @@ QString SessionManager::getTakeAudioPath(const QString &sessionId, const QString
         return rootPath;
     }
     return takesPath;
+}
+
+bool SessionManager::isLegacySingleTakeSession(const SessionData &session) const {
+    int ordinaryCount = 0;
+    for (const auto &t : session.takes) {
+        if (!isConversationTake(t)) ++ordinaryCount;
+    }
+    if (ordinaryCount != 1) return false;
+    for (const auto &t : session.takes) {
+        if (isConversationTake(t)) continue;
+        if (t.audioFileName.isEmpty() || t.audioFileName == QStringLiteral("audio.wav")) return true;
+        QString takePath = getTakesDirectory(session.id) + "/" + t.audioFileName;
+        if (!QFile::exists(takePath) && QFile::exists(getAudioPath(session.id))) return true;
+    }
+    return false;
+}
+
+bool SessionManager::loadTakeAudio(const QString &sessionId, const SessionTake &take, std::vector<float> &outPcm, qint64 &outDurationMs, QString *resolvedPathOut) const {
+    outPcm.clear();
+    outDurationMs = 0;
+    if (isConversationTake(take)) {
+        if (resolvedPathOut) resolvedPathOut->clear();
+        return false;
+    }
+    QString takeAudioPath;
+    if (!take.audioFileName.isEmpty()) {
+        QString candidate = take.audioFileName.startsWith("/")
+            ? take.audioFileName
+            : (getTakesDirectory(sessionId) + "/" + take.audioFileName);
+        if (QFile::exists(candidate)) {
+            takeAudioPath = candidate;
+        } else if (take.audioFileName == QStringLiteral("audio.wav")) {
+            QString rootWav = getAudioPath(sessionId);
+            if (QFile::exists(rootWav)) takeAudioPath = rootWav;
+        }
+    }
+    if (takeAudioPath.isEmpty()) {
+        if (resolvedPathOut) resolvedPathOut->clear();
+        return false;
+    }
+    uint32_t dur = 0;
+    if (!AudioUtils::loadWavToMono16k(takeAudioPath, outPcm, dur)) {
+        outPcm.clear();
+        return false;
+    }
+    outDurationMs = dur;
+    if (resolvedPathOut) *resolvedPathOut = takeAudioPath;
+    return true;
 }
 
 QList<SessionData> SessionManager::listSessions() const {
@@ -161,7 +222,9 @@ QList<SessionData> SessionManager::listSessions() const {
 SessionData SessionManager::createNewSession(const QString &title, const QString &language) {
     SessionData session;
     QDateTime now = QDateTime::currentDateTime();
-    session.id = "session_" + now.toString("yyyyMMdd_hhmmss");
+    // Append UUID suffix so two sessions created within the same second cannot collide (Phase 1)
+    const QString suffix = QUuid::createUuid().toString(QUuid::WithoutBraces).remove('-').left(8);
+    session.id = QStringLiteral("session_%1_%2").arg(now.toString("yyyyMMdd_hhmmss"), suffix);
     session.title = title.isEmpty() ? tr("Training Session %1").arg(now.toString("yyyy-MM-dd hh:mm")) : title;
     session.createdAt = now;
     session.updatedAt = now;
@@ -173,29 +236,24 @@ SessionData SessionManager::createNewSession(const QString &title, const QString
         "**Language:** %3  \n\n"
         "## Session Notes\n\n"
         "- Record audio using the Record button above.\n"
-        "- Whisper.cpp will transcribe the sentences with timestamps.\n"
+        "- Choose Whisper (local) or Soniox (live cloud) for transcription.\n"
         "- Click any sentence to replay or compare with Pocket TTS!\n"
     ).arg(session.title, now.toString("yyyy-MM-dd hh:mm:ss"), language);
 
-    SessionTake t1;
-    t1.id = "take_1";
-    t1.name = "Take 1";
-    t1.createdAt = now;
-    t1.durationMs = 0;
-    t1.audioFileName = "take_1.wav";
-    session.takes.append(t1);
+    SessionTake &t1 = session.addNewTake(tr("Take 1"));
+    session.lastRecordTakeId = t1.id;
     session.currentTakeIndex = 0;
 
-    QDir().mkpath(sessionDirectory(session.id));
-    QDir().mkpath(getTtsDirectory(session.id));
-    QDir().mkpath(getTakesDirectory(session.id));
+    OratoV2::SecurityUtils::ensurePrivateDir(sessionDirectory(session.id));
+    OratoV2::SecurityUtils::ensurePrivateDir(getTtsDirectory(session.id));
+    OratoV2::SecurityUtils::ensurePrivateDir(getTakesDirectory(session.id));
 
-    saveSession(session);
+    saveSessionMetadataAndNote(session);
     emit sessionsListChanged();
     return session;
 }
 
-bool SessionManager::loadSession(const QString &sessionId, SessionData &outSession, std::vector<float> &outPcm) {
+bool SessionManager::loadSession(const QString &sessionId, SessionData &outSession, std::vector<float> &outPcm, QStringList *warningsOut) {
     QString dir = sessionDirectory(sessionId);
     QString jsonPath = dir + "/session.json";
 
@@ -219,8 +277,11 @@ bool SessionManager::loadSession(const QString &sessionId, SessionData &outSessi
     }
 
     outSession = SessionData::fromJson(doc.object());
+    if (warningsOut) {
+        *warningsOut = outSession.duplicateAudioFileWarnings();
+    }
 
-    // Load note.md if exists
+    // Load note.md if exists (never modifies source files!)
     QString notePath = getNotePath(sessionId);
     if (QFile::exists(notePath)) {
         QFile noteFile(notePath);
@@ -231,9 +292,7 @@ bool SessionManager::loadSession(const QString &sessionId, SessionData &outSessi
         }
     }
 
-    // Load audio for active take if available, fallback to audio.wav
-    // For V2 Conversation takes, open manifest instead of loading entire WAV into outPcm!
-    QString takeAudioPath;
+    // Load audio for active take if available; only fall back to root audio.wav for legacy single-take projects!
     if (auto *take = outSession.currentTake()) {
         if (isConversationTake(*take)) {
             QString convDir = getConversationDirectory(sessionId, take->conversationRef);
@@ -252,23 +311,19 @@ bool SessionManager::loadSession(const QString &sessionId, SessionData &outSessi
             emit sessionLoaded(sessionId);
             return true;
         }
-        if (!take->audioFileName.isEmpty()) {
-            takeAudioPath = getTakeAudioPath(sessionId, take->audioFileName);
-        }
-        if (!take->segments.isEmpty()) {
-            outSession.segments = take->segments;
-        }
-    }
-    if (takeAudioPath.isEmpty() || !QFile::exists(takeAudioPath)) {
-        takeAudioPath = getAudioPath(sessionId);
-    }
-
-    if (QFile::exists(takeAudioPath)) {
-        uint32_t dur = 0;
-        AudioUtils::loadWavToMono16k(takeAudioPath, outPcm, dur);
-        outSession.durationMs = dur;
-        if (auto *take = outSession.currentTake()) {
+        outSession.segments = take->segments;
+        qint64 dur = 0;
+        if (loadTakeAudio(sessionId, *take, outPcm, dur)) {
+            outSession.durationMs = dur;
             take->durationMs = dur;
+        } else if (isLegacySingleTakeSession(outSession) && QFile::exists(getAudioPath(sessionId))) {
+            uint32_t legacyDur = 0;
+            AudioUtils::loadWavToMono16k(getAudioPath(sessionId), outPcm, legacyDur);
+            outSession.durationMs = legacyDur;
+            take->durationMs = legacyDur;
+        } else {
+            outPcm.clear();
+            outSession.durationMs = take->durationMs;
         }
     } else {
         outPcm.clear();
@@ -278,16 +333,59 @@ bool SessionManager::loadSession(const QString &sessionId, SessionData &outSessi
     return true;
 }
 
-bool SessionManager::saveSession(SessionData &session, const std::vector<float> &pcmSamples) {
-    if (session.id.isEmpty()) return false;
+bool SessionManager::saveSessionMetadataAndNote(SessionData &session, QString *errorOut) {
+    if (session.id.isEmpty()) {
+        if (errorOut) *errorOut = tr("Session ID is empty.");
+        return false;
+    }
 
     QString dir = sessionDirectory(session.id);
-    QDir().mkpath(dir);
-    QDir().mkpath(getTtsDirectory(session.id));
-    QString takesDir = getTakesDirectory(session.id);
-    QDir().mkpath(takesDir);
+    if (!OratoV2::SecurityUtils::ensurePrivateDir(dir) ||
+        !OratoV2::SecurityUtils::ensurePrivateDir(getTtsDirectory(session.id)) ||
+        !OratoV2::SecurityUtils::ensurePrivateDir(getTakesDirectory(session.id))) {
+        QString msg = tr("Failed to create session directories for %1").arg(session.id);
+        if (errorOut) *errorOut = msg;
+        emit errorOccurred(msg);
+        return false;
+    }
 
     session.updatedAt = QDateTime::currentDateTime();
+
+    QString werr;
+    if (!OratoV2::SecurityUtils::writeFileAtomic(getNotePath(session.id), session.noteMarkdown.toUtf8(), true, &werr)) {
+        if (errorOut) *errorOut = werr;
+        emit errorOccurred(werr);
+        return false;
+    }
+
+    QByteArray jsonBytes = QJsonDocument(session.toJson()).toJson(QJsonDocument::Indented);
+    if (!OratoV2::SecurityUtils::writeFileAtomic(dir + "/session.json", jsonBytes, true, &werr)) {
+        if (errorOut) *errorOut = werr;
+        emit errorOccurred(werr);
+        return false;
+    }
+
+    emit sessionSaved(session.id);
+    emit sessionsListChanged();
+    return true;
+}
+
+bool SessionManager::saveSession(SessionData &session, const std::vector<float> &pcmSamples, QString *errorOut) {
+    if (session.id.isEmpty()) {
+        if (errorOut) *errorOut = tr("Session ID is empty.");
+        return false;
+    }
+
+    QString dir = sessionDirectory(session.id);
+    QString takesDir = getTakesDirectory(session.id);
+    if (!OratoV2::SecurityUtils::ensurePrivateDir(dir) ||
+        !OratoV2::SecurityUtils::ensurePrivateDir(getTtsDirectory(session.id)) ||
+        !OratoV2::SecurityUtils::ensurePrivateDir(takesDir)) {
+        QString msg = tr("Failed to create session directories for %1").arg(session.id);
+        if (errorOut) *errorOut = msg;
+        emit errorOccurred(msg);
+        return false;
+    }
 
     // Save audio ONLY for legacy non-conversation takes (never rewrite multi-GB conversation audio!)
     const bool activeIsConversation = session.currentTake() && isConversationTake(*session.currentTake());
@@ -295,17 +393,10 @@ bool SessionManager::saveSession(SessionData &session, const std::vector<float> 
         qint64 durMs = static_cast<qint64>((pcmSamples.size() * 1000) / 16000);
         session.durationMs = durMs;
 
-        // Ensure at least one take exists
         if (session.takes.isEmpty()) {
-            SessionTake t1;
-            t1.id = "take_1";
-            t1.name = "Take 1";
-            t1.createdAt = session.createdAt;
+            SessionTake &t1 = session.addNewTake(tr("Take 1"));
             t1.durationMs = durMs;
-            t1.audioFileName = "take_1.wav";
             t1.segments = session.segments;
-            session.takes.append(t1);
-            session.currentTakeIndex = 0;
         }
 
         auto *curTake = session.currentTake();
@@ -315,41 +406,57 @@ bool SessionManager::saveSession(SessionData &session, const std::vector<float> 
             if (curTake->audioFileName.isEmpty()) {
                 curTake->audioFileName = curTake->id + ".wav";
             }
+            // Refuse overwriting another take's WAV file if legacy duplicate reference exists!
+            for (const auto &other : session.takes) {
+                if (&other != curTake && !isConversationTake(other) &&
+                    !other.audioFileName.isEmpty() && other.audioFileName == curTake->audioFileName) {
+                    QString msg = tr("Refusing to overwrite shared audio filename '%1' referenced by multiple takes. Create a new take instead.").arg(curTake->audioFileName);
+                    if (errorOut) *errorOut = msg;
+                    emit errorOccurred(msg);
+                    return false;
+                }
+            }
             QString takePath = takesDir + "/" + curTake->audioFileName;
-            AudioUtils::writeWavFile(takePath, pcmSamples, 16000, 1);
+            QString tmpTakePath = takePath + QStringLiteral(".tmp.%1").arg(QCoreApplication::applicationPid());
+            if (!AudioUtils::writeWavFile(tmpTakePath, pcmSamples, 16000, 1)) {
+                QFile::remove(tmpTakePath);
+                QString msg = tr("Failed to write take audio file: %1").arg(takePath);
+                if (errorOut) *errorOut = msg;
+                emit errorOccurred(msg);
+                return false;
+            }
+            QFile::remove(takePath);
+            if (!QFile::rename(tmpTakePath, takePath)) {
+                QFile::remove(tmpTakePath);
+                QString msg = tr("Failed to finalize take audio file: %1").arg(takePath);
+                if (errorOut) *errorOut = msg;
+                emit errorOccurred(msg);
+                return false;
+            }
+            session.lastRecordTakeId = curTake->id;
         }
 
-        // Also save audio.wav at session root for backwards compatibility
-        QString audioPath = getAudioPath(session.id);
-        AudioUtils::writeWavFile(audioPath, pcmSamples, 16000, 1);
-        session.audioFileName = "audio.wav";
+        // Only update legacy root audio.wav for legacy single-take sessions!
+        if (isLegacySingleTakeSession(session)) {
+            QString audioPath = getAudioPath(session.id);
+            AudioUtils::writeWavFile(audioPath, pcmSamples, 16000, 1);
+            session.audioFileName = "audio.wav";
+        }
     }
 
-    // Save note.md
-    QString notePath = getNotePath(session.id);
-    QFile noteFile(notePath);
-    if (noteFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        QTextStream out(&noteFile);
-        out << session.noteMarkdown;
-        noteFile.close();
-    }
-
-    // Save session.json
-    QString jsonPath = dir + "/session.json";
-    QFile jsonFile(jsonPath);
-    if (jsonFile.open(QIODevice::WriteOnly)) {
-        QJsonDocument doc(session.toJson());
-        jsonFile.write(doc.toJson(QJsonDocument::Indented));
-        jsonFile.close();
-    }
-
-    emit sessionSaved(session.id);
-    emit sessionsListChanged();
-    return true;
+    return saveSessionMetadataAndNote(session, errorOut);
 }
 
 bool SessionManager::deleteSession(const QString &sessionId) {
+    if (sessionId.isEmpty() || !OratoV2::SecurityUtils::isSafeArchiveEntryName(sessionId)) {
+        emit errorOccurred(tr("Refusing to delete invalid session ID: %1").arg(sessionId));
+        return false;
+    }
     QString dir = sessionDirectory(sessionId);
+    if (!OratoV2::SecurityUtils::isSafeRelativePath(sessionsRootDirectory(), sessionId)) {
+        emit errorOccurred(tr("Refusing to delete path outside sessions directory."));
+        return false;
+    }
     QDir sessionDir(dir);
     if (sessionDir.exists()) {
         bool ok = sessionDir.removeRecursively();

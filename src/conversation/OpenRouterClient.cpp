@@ -291,10 +291,30 @@ bool OpenRouterClient::sendFeedbackReview(quint64 runGeneration,
     nreq.setRawHeader("Authorization", ("Bearer " + runtimeApiKey.trimmed()).toUtf8());
     nreq.setRawHeader("X-Title", "Orato");
 
-    QNetworkReply *reply = m_nam->post(nreq, rawBody);
+    if (m_activeFeedbackReply) {
+        m_feedbackAbortedByUser = true;
+        QNetworkReply *oldFb = m_activeFeedbackReply;
+        m_activeFeedbackReply = nullptr;
+        if (m_budget && !m_activeFeedbackReservationId.isEmpty()) {
+            m_budget->markPending(m_activeFeedbackReservationId, 0);
+            m_activeFeedbackReservationId.clear();
+        }
+        oldFb->abort();
+        oldFb->deleteLater();
+    }
+    m_feedbackAbortedByUser = false;
+    m_activeFeedbackRunGen = runGeneration;
+    m_activeFeedbackReservationId = reservationId;
+    m_activeFeedbackReply = m_nam->post(nreq, rawBody);
+    QNetworkReply *reply = m_activeFeedbackReply;
     emit networkBytesTransferred(rawBody.size(), 0);
 
     connect(reply, &QNetworkReply::finished, this, [this, reply, runGeneration, req, reservationId]() {
+        if (m_activeFeedbackReply == reply) m_activeFeedbackReply = nullptr;
+        if (m_feedbackAbortedByUser) {
+            reply->deleteLater();
+            return;
+        }
         QByteArray data = reply->readAll();
         emit networkBytesTransferred(0, data.size());
         if (reply->error() != QNetworkReply::NoError) {
@@ -332,6 +352,18 @@ void OpenRouterClient::abortActive() {
         r->abort();
         r->deleteLater();
         emit chatStreamFinished(m_activeRunGen, m_activeMessageId, true, QString());
+    }
+    if (m_activeFeedbackReply) {
+        m_feedbackAbortedByUser = true;
+        QNetworkReply *fb = m_activeFeedbackReply;
+        m_activeFeedbackReply = nullptr;
+        if (m_budget && !m_activeFeedbackReservationId.isEmpty()) {
+            m_budget->markPending(m_activeFeedbackReservationId, 0);
+            m_activeFeedbackReservationId.clear();
+        }
+        fb->abort();
+        fb->deleteLater();
+        emit feedbackFailed(m_activeFeedbackRunGen, tr("Feedback request cancelled."));
     }
 }
 

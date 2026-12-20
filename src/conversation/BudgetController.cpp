@@ -125,23 +125,26 @@ BudgetController::BudgetController(const QString &ledgerFilePath, IClock *clock,
 
 void BudgetController::installReferencePricingCatalog() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    QString nowUtc = m_clock->utcNow().toString(Qt::ISODate);
+    // Fixed catalog quote date — NEVER reset updatedUtc to today on every launch (Phase 6)!
+    static const QString kCatalogDateUtc = QStringLiteral("2026-12-20T00:00:00Z");
     m_pricing.clear();
 
-    // Reference planning estimates from design doc (NOT guaranteed rates or consent to spend)
+    // Reference planning estimates (NOT guaranteed rates or consent to spend)
     // Sophon v2: $10 / 3,571 min = ~$0.0028/min = $0.168/hour = 168,000 micro-USD/hour
     m_pricing.append({ServiceKind::SophonVoice, QStringLiteral("sophon-realtime-v2"),
-                      QStringLiteral("ref-2026-12-20"), nowUtc, 168'000, 0, 0, 24 * 30, true});
+                      QStringLiteral("ref-2026-12-20"), kCatalogDateUtc, 168'000, 0, 0, 24 * 30, true});
 
     // Soniox v6: ~$0.12/hour = 120,000 micro-USD/hour
     m_pricing.append({ServiceKind::SonioxCaptions, QStringLiteral("stt-rt-v6"),
-                      QStringLiteral("ref-2026-12-20"), nowUtc, 120'000, 0, 0, 24 * 30, true});
+                      QStringLiteral("ref-2026-12-20"), kCatalogDateUtc, 120'000, 0, 0, 24 * 30, true});
 
-    // Combined rate: ~$0.288/hour = 288,000 micro-USD/hour
+    // OpenRouter shipped default estimate (conservative planning rate; update from live quote!)
+    m_pricing.append({ServiceKind::OpenRouterText, QStringLiteral("deepseek/deepseek-v4.1-flash-1214"),
+                      QStringLiteral("ref-2026-12-20"), kCatalogDateUtc, 0, 500'000, 1'500'000, 24 * 30, true});
 
-    // OpenRouter text reference (conservative default placeholder; user updates per model)
+    // Fallback planning rate labeled explicitly as default
     m_pricing.append({ServiceKind::OpenRouterText, QStringLiteral("default"),
-                      QStringLiteral("ref-2026-12-20"), nowUtc, 0, 1'000'000, 3'000'000, 24 * 30, true});
+                      QStringLiteral("ref-2026-12-20"), kCatalogDateUtc, 0, 1'000'000, 3'000'000, 24 * 30, true});
 }
 
 bool BudgetController::load() {
@@ -442,13 +445,96 @@ ReservationResult BudgetController::reserveTextRequest(const QString &takeId,
     rec.source = QStringLiteral("local_estimate");
     rec.takeId = takeId;
 
+    // Fail closed if durable ledger write fails (Phase 6)
     m_records.append(rec);
-    saveLocked();
+    if (!saveLocked()) {
+        m_records.removeLast();
+        res.allowed = false;
+        res.limitingFactor = QStringLiteral("ledger_write_failed");
+        res.denyReason = QStringLiteral("Could not write spending ledger (%1). Request blocked to prevent untracked spend.").arg(m_ledgerPath);
+        return res;
+    }
 
     res.allowed = true;
     res.reservationId = rec.id;
     res.clientRefId = rec.clientRefId;
     res.reservedMicroUsd = cost;
+    res.limitingFactor = QStringLiteral("ok");
+    return res;
+}
+
+ReservationResult BudgetController::reserveSttRequest(const QString &takeId,
+                                                      const QString &model,
+                                                      qint64 durationSec) {
+    ReservationResult res;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_limits.monthlyLimitMicroUsd <= 0) {
+        res.allowed = false;
+        res.limitingFactor = QStringLiteral("zero_allowance");
+        res.denyReason = QStringLiteral("Paid allowance is $0.00. Set a budget in Settings → Usage & Limits before using OpenRouter STT.");
+        return res;
+    }
+    if (m_limits.maxDataBytesPerMonth > 0 &&
+        m_dataBytesByMonth.value(monthKeyForUtc(m_clock->utcNow()), 0) >= m_limits.maxDataBytesPerMonth) {
+        res.allowed = false;
+        res.limitingFactor = QStringLiteral("data_allowance_exhausted");
+        res.denyReason = QStringLiteral("Monthly data allowance reached.");
+        return res;
+    }
+
+    // Conservative planning reservation ($0.36/h = 100 micro-USD/sec); replaced by provider usage.cost on response!
+    const qint64 useSec = std::max<qint64>(1, durationSec);
+    const qint64 estCost = useSec * 100LL;
+    if (m_limits.perRequestLimitMicroUsd > 0 && estCost > m_limits.perRequestLimitMicroUsd) {
+        res.allowed = false;
+        res.limitingFactor = QStringLiteral("per_request_limit");
+        res.denyReason = QStringLiteral("Estimated STT reservation %1 exceeds per-request limit %2.")
+                             .arg(formatMicroUsd(estCost, 4), formatMicroUsd(m_limits.perRequestLimitMicroUsd, 4));
+        return res;
+    }
+
+    QString factor;
+    const qint64 spendable = computeSpendableLocked(takeId, ServiceKind::OpenRouterText, &factor, true);
+    if (estCost > spendable) {
+        res.allowed = false;
+        res.limitingFactor = factor;
+        res.denyReason = QStringLiteral("Insufficient allowance (%1): need %2, spendable %3.")
+                             .arg(factor, formatMicroUsd(estCost, 4), formatMicroUsd(spendable, 4));
+        return res;
+    }
+
+    const QDateTime nowUtc = m_clock->utcNow();
+    UsageRecord rec;
+    rec.id = newId("res");
+    rec.clientRefId = newId("cref");
+    rec.service = ServiceKind::OpenRouterText;
+    rec.provider = QStringLiteral("openrouter_stt");
+    rec.model = model;
+    rec.startedAtUtc = nowUtc.toString(Qt::ISODateWithMs);
+    rec.billingPeriodDay = dayKeyForUtc(nowUtc);
+    rec.billingPeriodMonth = monthKeyForUtc(nowUtc);
+    rec.connectedSeconds = static_cast<double>(useSec);
+    rec.estimatedMicroUsd = estCost;
+    rec.reservedMicroUsd = estCost;
+    rec.state = QStringLiteral("reserved");
+    rec.pricingVersion = QStringLiteral("stt-ref-2026-12-20");
+    rec.isEstimated = true;
+    rec.source = QStringLiteral("local_estimate");
+    rec.takeId = takeId;
+
+    m_records.append(rec);
+    if (!saveLocked()) {
+        m_records.removeLast();
+        res.allowed = false;
+        res.limitingFactor = QStringLiteral("ledger_write_failed");
+        res.denyReason = QStringLiteral("Could not write spending ledger (%1). Request blocked to prevent untracked spend.").arg(m_ledgerPath);
+        return res;
+    }
+
+    res.allowed = true;
+    res.reservationId = rec.id;
+    res.clientRefId = rec.clientRefId;
+    res.reservedMicroUsd = estCost;
     res.limitingFactor = QStringLiteral("ok");
     return res;
 }
@@ -496,15 +582,20 @@ ReservationResult BudgetController::reserveLiveInterval(ServiceKind service,
         return res;
     }
 
+    // Count simultaneous streams in the same take as ONE practice interval (Phase 6)
     QString day = dayKeyForUtc(m_clock->utcNow());
     if (m_limits.dailyLiveMinutesLimit > 0) {
-        qint64 usedSecToday = 0;
+        QMap<QString, qint64> maxSecByTake;
         for (const auto &r : m_records) {
             if (r.state != "released" && r.billingPeriodDay == day &&
                 (r.service == ServiceKind::SophonVoice || r.service == ServiceKind::SonioxCaptions)) {
-                usedSecToday += static_cast<qint64>(std::ceil(r.connectedSeconds));
+                QString key = r.takeId.isEmpty() ? r.id : r.takeId;
+                qint64 sec = static_cast<qint64>(std::ceil(r.connectedSeconds));
+                maxSecByTake[key] = std::max(maxSecByTake.value(key, 0), sec);
             }
         }
+        qint64 usedSecToday = 0;
+        for (qint64 v : maxSecByTake) usedSecToday += v;
         if (usedSecToday >= m_limits.dailyLiveMinutesLimit * 60LL) {
             res.allowed = false;
             res.limitingFactor = QStringLiteral("daily_time_limit");
@@ -541,8 +632,15 @@ ReservationResult BudgetController::reserveLiveInterval(ServiceKind service,
     rec.source = QStringLiteral("local_estimate");
     rec.takeId = takeId;
 
+    // Fail closed if durable ledger write fails (Phase 6)
     m_records.append(rec);
-    saveLocked();
+    if (!saveLocked()) {
+        m_records.removeLast();
+        res.allowed = false;
+        res.limitingFactor = QStringLiteral("ledger_write_failed");
+        res.denyReason = QStringLiteral("Could not write spending ledger (%1). Request blocked to prevent untracked spend.").arg(m_ledgerPath);
+        return res;
+    }
 
     res.allowed = true;
     res.reservationId = rec.id;
@@ -725,6 +823,8 @@ BudgetSnapshot BudgetController::snapshot(const QString &currentTakeId,
     QString day = dayKeyForUtc(m_clock->utcNow());
     QString month = monthKeyForUtc(m_clock->utcNow());
 
+    // Simultaneous streams count once toward daily practice minutes, while provider durations remain separate (Phase 6)
+    QMap<QString, qint64> maxPracticeByTakeToday;
     for (const auto &r : m_records) {
         if (r.state == "released") continue;
         qint64 charge = 0;
@@ -750,13 +850,16 @@ BudgetSnapshot BudgetController::snapshot(const QString &currentTakeId,
             s.todaySpentMicroUsd += charge;
             s.connectedSecondsToday[r.service] = s.connectedSecondsToday.value(r.service, 0) + static_cast<qint64>(r.connectedSeconds);
             if (r.service == ServiceKind::SophonVoice || r.service == ServiceKind::SonioxCaptions) {
-                s.usedDailySeconds += static_cast<qint64>(r.connectedSeconds);
+                QString key = r.takeId.isEmpty() ? r.id : r.takeId;
+                qint64 sec = static_cast<qint64>(r.connectedSeconds);
+                maxPracticeByTakeToday[key] = std::max(maxPracticeByTakeToday.value(key, 0), sec);
             }
         }
         if (!currentTakeId.isEmpty() && r.takeId == currentTakeId) {
             s.currentTakeSpentMicroUsd += charge;
         }
     }
+    for (qint64 v : maxPracticeByTakeToday) s.usedDailySeconds += v;
 
     s.usedDailySeconds = std::max(s.usedDailySeconds, activeRunElapsedSec);
     qint64 committed = s.reportedMicroUsd + s.pendingMicroUsd + s.reservedMicroUsd + s.unallocatedReserveMicroUsd;

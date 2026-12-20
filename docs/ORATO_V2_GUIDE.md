@@ -5,12 +5,14 @@ Orato V2 adds **Conversation Mode** alongside the existing recording studio work
 ## 1. Local-Only Use (Default, $0 Spend)
 
 - Opening Orato starts with **microphone off, cloud off, and a `$0.00` monthly budget limit**.
-- No paid API call, microphone capture, or upload occurs unless you explicitly enable it in **Resume…** (or confirm an **Ask AI** preview dialog) and configure a non-zero budget limit.
-- In **Conversation** mode, the workspace offers three views without dropping drafts, scroll position, active connections, or running costs:
-  - **Chat** (default): thread journal, local notes (`$0`), bookmarks, inline caption edit revisions, and IME-safe composer (`Enter` does not submit during preedit composition).
+- Switching to **Conversation** on a session without a conversation take shows a quiet setup screen without creating any take, folder, recording, or connection.
+- No paid API call, microphone capture, or upload occurs unless you explicitly start a session (or confirm an **Ask AI** preview dialog showing actual ZDR/data-collection flags and full outgoing context) and configure a non-zero budget limit.
+- In **Record** mode, **Transcription** lets you choose **Whisper · local after recording**, **Soniox · live cloud** (only new speech uploads on Append; **Stop cloud** keeps local WAV recording active), **OpenRouter · cloud after recording** (uses `/api/v1/audio/transcriptions` with `OPENROUTER_API_KEY`, presets like `openai/whisper-large-v3-turbo` and `qwen/qwen3-asr-1.7b`, editable model slug, `<=45s` WAV chunking, automatic `verbose_json` → `json` fallback on HTTP 400, and `usage.cost` budget reconciliation), or **Off**.
+- In **Conversation** mode, the workspace hides Record/Whisper controls and offers three views without dropping drafts, scroll position, active connections, or running costs:
+  - **Chat** (default): thread journal, local notes (`$0`), bookmarks, inline caption edit revisions, collapsible search/filters, compact action bar, and IME-safe composer (`Enter` does not submit during preedit composition).
   - **Audio**: synchronized dual-lane waveform (**Me** and **Assistant**) backed by windowed reads so long takes do not load full WAVs into RAM.
   - **Split**: side-by-side Chat and Audio view.
-- Click **Load 60s Offline Demo** in the Conversation header to load a deterministic synthetic 60-second overlap and interruption scenario locally at `$0`.
+- Click **Tools → Try 60s Offline Demo (sample session)** to load a deterministic synthetic 60-second overlap and interruption scenario in an isolated sample session locally at `$0`.
 
 ## 2. Optional Cloud Providers & Runtime Credentials
 
@@ -22,7 +24,7 @@ Orato **never saves plaintext API keys** in `session.json`, conversation manifes
 | Soniox | Independent `stt-rt-v6` learner captions (`ORATO_ENABLE_CLOUD=ON`) | `wss://stt-rt.soniox.com/transcribe-websocket` | `SONIOX_API_KEY` | `account=soniox` |
 | OpenRouter | HTTPS streaming typed Ask AI + JSON-schema feedback | `https://openrouter.ai/api/v1/chat/completions` | `OPENROUTER_API_KEY` | `account=openrouter` |
 
-Check active key sources (without revealing values) or enter/clear keys directly under **Settings → Conversation & Cloud** (or click **Cloud Settings…** in the Conversation header). Entered keys are masked and stored only in the desktop keyring (when `secret-tool` is available and checked) or in runtime session memory until exit — never in plaintext session files. The default OpenRouter model is `deepseek/deepseek-v4.1-flash-1214`.
+Check active key sources (without revealing values) or enter/clear keys directly under **Settings → Cloud & Privacy**. Entered keys are masked and stored only in the desktop keyring (when `secret-tool` is available and checked) or in runtime session memory until exit — never in plaintext session files. Key edits and clears are applied only when you confirm Settings (Cancel leaves the keyring untouched). The default OpenRouter model is `deepseek/deepseek-v4.1-flash-1214`.
 
 - **OpenRouter privacy defaults**: Zero Data Retention (`zdr: true`), `data_collection: "deny"`, and `allow_fallbacks: false` are enabled by default and fail closed if the provider denies them.
 - **Soniox reconnect tokens**: held strictly in runtime memory only and redacted/omitted from disk logs and exports.
@@ -93,11 +95,11 @@ The control bar stays visible identically across **Chat**, **Audio**, and **Spli
 Click **Export…** in Conversation Mode to preview inventory and export:
 
 - **Listen**: aligned `conversation.wav` mix only.
-- **Study**: Listen + aligned `me.wav`, `assistant-played.wav`, speaker WebVTTs, `chat.md`, `note.md`, `feedback.json`, `bookmarks.json`, and manifest.
+- **Study**: Listen + aligned `me.wav`, `assistant-played.wav`, speaker WebVTTs, `chat.md`, `feedback.json`, `bookmarks.json`, manifest, and optional `note.md` (excluded by default via `includeSessionMarkdown`).
 - **FullArchive**: Study + all recorded tracks (including received replies), response history, timing events, secret-sanitized provider logs, usage snapshot, SHA-256 checksums, and README.
 - **ThreadOnly**: Markdown + JSONL export for typed conversations.
 
-Exports support both directory output and a pure-C++ **ZIP64** writer (uncompressed `STORE` mode for fast, lossless audio archives >4 GB). Private local notes are excluded by default when sharing, and provider logs/JSON are re-sanitized plus optional user redaction literals applied.
+Exports run off the GUI thread with a cancelable progress dialog, stream WAV mixes in fixed 2s windows, and support both directory output and a pure-C++ **ZIP64** writer (staged in a temp directory, uncompressed `STORE` mode for fast, lossless audio archives >4 GB). Private local notes and session Markdown are excluded by default when sharing, and literal redaction applies across all exported text formats (leaving spoken audio audible).
 
 Click **Import…** to reimport a directory or ZIP64 archive offline:
 

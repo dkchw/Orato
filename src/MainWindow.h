@@ -28,21 +28,30 @@
 #include "conversation/SophonClient.h"
 #include "conversation/SonioxClient.h"
 #include "conversation/OpenRouterClient.h"
+#include "conversation/OpenRouterSttClient.h"
+#include "conversation/AudioFanout.h"
+#include "conversation/TimelineIndex.h"
+#include "settings/AppSettings.h"
 #include "widgets/ConversationWorkspaceWidget.h"
+
+class TestOratoV4Window;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
+    friend class TestOratoV4Window;
 
 public:
     enum class WorkspaceLayout {
         StackedSplit, // Note on top, Transcript under it
         SideSplit,    // Note on left, Transcript on right
         Tabbed,       // Classic tabs
-        Conversation  // V2 Conversation mode (Chat, Audio, Split)
+        Conversation  // V2/V4 Conversation mode (Chat, Audio, Split)
     };
 
-    explicit MainWindow(QWidget *parent = nullptr);
-    ~MainWindow() override = default;
+    explicit MainWindow(QWidget *parent = nullptr,
+                        const QString &prefsOverridePath = QString(),
+                        bool testMode = false);
+    ~MainWindow() override;
 
 private slots:
     // Session management
@@ -64,6 +73,7 @@ private slots:
     void onPauseToggle();
     void onRecordingDurationChanged(qint64 ms);
     void onRecordingFinished(const QString &savedPath, qint64 durationMs);
+    void onLegacyRecordingFinished(const QString &takeId, int audioRevision, const QString &savedPath, qint64 durationMs);
     void onAudioInputDeviceChanged(int index);
     void refreshAudioDevices();
 
@@ -116,8 +126,9 @@ private slots:
     void onNewTakeClicked();
     void onDeleteTakeClicked();
 
-    // V2 Conversation mode
+    // V2/V4 Conversation mode
     void onOpenConversationMode();
+    void onSwitchToRecordMode();
     void onNewConversationTake();
     void onLoadOfflineDemo();
     void onExportConversation();
@@ -131,6 +142,8 @@ protected:
 
 private:
     void setupUi();
+    void setupSessionHeader(QWidget *container);
+    void setupRecordToolbar(QWidget *container);
     void setupTopBar(QWidget *container);
     void setupWaveformArea(QWidget *container);
     void setupSidebar(QWidget *container);
@@ -139,6 +152,15 @@ private:
     void setupConversationSubsystem();
     void openActiveConversationTake();
     bool isTextInputFocused() const;
+    void applyThemeAndPreferences(const OratoV2::AppPreferences &prefs);
+    bool confirmLeaveActiveWork(const QString &actionLabel);
+    bool saveDirtyCurrentSession(bool showDialogOnFailure = true);
+    bool startRecordSonioxIfSelected(bool appendMode, const QString &takeId, qint64 startOffsetMs);
+    void finishRecordSoniox(bool graceful);
+    void stopRecordSonioxNow(const QString &reason);
+    QString ensureConversationTakeForAction();
+    void updateModeToggleStyles();
+    void updateRecordTranscriptionUi();
 
     QString formatTime(qint64 ms) const;
     void loadCurrentSessionData();
@@ -152,7 +174,7 @@ private:
     PocketTTSEngine *m_tts = nullptr;
     SessionManager *m_sessionManager = nullptr;
 
-    // V2 Conversation subsystem
+    // V2/V4 Conversation subsystem
     OratoV2::BudgetController *m_budgetController = nullptr;
     OratoV2::ResourceMonitor *m_resourceMonitor = nullptr;
     OratoV2::ConversationController *m_convController = nullptr;
@@ -160,7 +182,36 @@ private:
     OratoV2::SonioxClient *m_sonioxClient = nullptr;
     OratoV2::OpenRouterClient *m_openRouterClient = nullptr;
     OratoV2::ConversationWorkspaceWidget *m_convWorkspace = nullptr;
+
+    // Phase 4: Shared live Soniox path for Record mode (NEVER starts Sophon/OpenRouter or Conversation take!)
+    OratoV2::SonioxClient *m_recordSonioxClient = nullptr;
+    OratoV2::OpenRouterSttClient *m_openRouterSttClient = nullptr;
+    OratoV2::AudioFanout *m_recordFanout = nullptr;
+    OratoV2::TimelineIndex *m_recordTimeline = nullptr;
+    bool m_recordSonioxActive = false;
+    bool m_recordSonioxFinishing = false;
+    QString m_recordSonioxTakeId;
+    QString m_recordSonioxReservationId;
+    QComboBox *m_recordTransModeCombo = nullptr;
+    QComboBox *m_openRouterSttModelCombo = nullptr;
+    QPushButton *m_recordStopCloudBtn = nullptr;
+    QLabel *m_recordCloudStatusLabel = nullptr;
+
+    // Shared preferences & workspace memory
+    OratoV2::AppPreferences m_prefs;
+    QString m_prefsOverridePath;
+    bool m_testMode = false;
+    QString m_pendingWhisperTakeId;
+    int m_pendingWhisperAudioRev = 0;
+    QString m_pendingTtsTakeId;
+    int m_pendingTtsAudioRev = 0;
+    bool m_notesDirty = false;
+    bool m_titleDirty = false;
+
+    QStackedWidget *m_topModeStack = nullptr;
+    QWidget *m_recordPage = nullptr;
     QWidget *m_legacyWaveformContainer = nullptr;
+    QPushButton *m_recordModeBtn = nullptr;
     QPushButton *m_conversationModeBtn = nullptr;
     QString m_pendingConvTtsFeedbackId;
 

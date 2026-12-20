@@ -8,6 +8,8 @@
 #include <QJsonDocument>
 #include <QFile>
 #include <QDir>
+#include <QSet>
+#include <QUuid>
 
 struct AudioSegment {
     int id = 0;
@@ -86,6 +88,7 @@ struct SessionTake {
     QString parentTakeId;
     QString conversationRef; // relative e.g. "conversations/<take-uuid>"
     QString threadId;
+    int audioRevision = 0;   // incremented whenever ordinary take audio changes
 
     QJsonObject toJson() const {
         QJsonObject obj;
@@ -106,6 +109,7 @@ struct SessionTake {
             if (!conversationRef.isEmpty()) obj["conversationRef"] = conversationRef;
             if (!threadId.isEmpty()) obj["threadId"] = threadId;
         }
+        if (audioRevision > 0) obj["audioRevision"] = audioRevision;
         return obj;
     }
 
@@ -125,6 +129,7 @@ struct SessionTake {
         take.parentTakeId = obj["parentTakeId"].toString();
         take.threadId = obj["threadId"].toString();
         take.isConversation = (obj["kind"].toString() == "conversation") || !take.conversationRef.isEmpty();
+        take.audioRevision = obj["audioRevision"].toInt(0);
         return take;
     }
 };
@@ -147,6 +152,46 @@ struct SessionData {
     QString threadId;
     QString threadJournalPath; // relative e.g. "thread/messages.jsonl"
 
+    // Optional v4 workspace memory (omitted when empty)
+    QString lastRecordTakeId;
+    QString lastConversationTakeId;
+
+    int indexOfTakeId(const QString &takeId) const {
+        if (takeId.isEmpty()) return -1;
+        for (int i = 0; i < takes.size(); ++i) {
+            if (takes[i].id == takeId || (!takes[i].takeUuid.isEmpty() && takes[i].takeUuid == takeId)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    SessionTake* findTakeById(const QString &takeId) {
+        int idx = indexOfTakeId(takeId);
+        return (idx >= 0) ? &takes[idx] : nullptr;
+    }
+
+    const SessionTake* findTakeById(const QString &takeId) const {
+        int idx = indexOfTakeId(takeId);
+        return (idx >= 0) ? &takes[idx] : nullptr;
+    }
+
+    QStringList duplicateAudioFileWarnings() const {
+        QStringList warnings;
+        QMap<QString, QStringList> usersByFile;
+        for (const auto &t : takes) {
+            if (t.isConversation || t.audioFileName.isEmpty()) continue;
+            usersByFile[t.audioFileName].append(t.name.isEmpty() ? t.id : t.name);
+        }
+        for (auto it = usersByFile.constBegin(); it != usersByFile.constEnd(); ++it) {
+            if (it.value().size() > 1) {
+                warnings.append(QStringLiteral("Duplicate audio file reference '%1' shared by: %2")
+                                    .arg(it.key(), it.value().join(QStringLiteral(", "))));
+            }
+        }
+        return warnings;
+    }
+
     SessionTake* currentTake() {
         if (currentTakeIndex >= 0 && currentTakeIndex < takes.size()) {
             return &takes[currentTakeIndex];
@@ -163,12 +208,34 @@ struct SessionData {
 
     SessionTake& addNewTake(const QString &name = QString()) {
         SessionTake take;
-        int nextNum = takes.size() + 1;
-        take.id = QString("take_%1").arg(nextNum);
-        take.name = name.isEmpty() ? QString("Take %1").arg(nextNum) : name;
+        // Generate permanent UUID-backed storage ID & filename to prevent overwrites after deletions (R1)
+        QSet<QString> existingIds;
+        QSet<QString> existingFiles;
+        QSet<QString> existingNames;
+        for (const auto &t : takes) {
+            existingIds.insert(t.id);
+            existingFiles.insert(t.audioFileName);
+            existingNames.insert(t.name);
+        }
+
+        QString uuidPart;
+        do {
+            uuidPart = QUuid::createUuid().toString(QUuid::WithoutBraces).remove('-').left(12);
+            take.id = QStringLiteral("take_") + uuidPart;
+            take.audioFileName = take.id + QStringLiteral(".wav");
+        } while (existingIds.contains(take.id) || existingFiles.contains(take.audioFileName));
+
+        if (!name.isEmpty()) {
+            take.name = name;
+        } else {
+            int displayNum = 1;
+            while (existingNames.contains(QStringLiteral("Take %1").arg(displayNum))) {
+                ++displayNum;
+            }
+            take.name = QStringLiteral("Take %1").arg(displayNum);
+        }
         take.createdAt = QDateTime::currentDateTime();
         take.durationMs = 0;
-        take.audioFileName = QString("take_%1.wav").arg(nextNum);
         takes.append(take);
         currentTakeIndex = takes.size() - 1;
         return takes.last();
@@ -212,6 +279,8 @@ struct SessionData {
 
         if (!threadId.isEmpty()) obj["threadId"] = threadId;
         if (!threadJournalPath.isEmpty()) obj["threadJournalPath"] = threadJournalPath;
+        if (!lastRecordTakeId.isEmpty()) obj["lastRecordTakeId"] = lastRecordTakeId;
+        if (!lastConversationTakeId.isEmpty()) obj["lastConversationTakeId"] = lastConversationTakeId;
 
         return obj;
     }
@@ -230,6 +299,8 @@ struct SessionData {
         data.currentTakeIndex = obj["currentTakeIndex"].toInt(0);
         data.threadId = obj["threadId"].toString();
         data.threadJournalPath = obj["threadJournalPath"].toString();
+        data.lastRecordTakeId = obj["lastRecordTakeId"].toString();
+        data.lastConversationTakeId = obj["lastConversationTakeId"].toString();
 
         QJsonArray segArray = obj["segments"].toArray();
         for (const auto &val : segArray) {

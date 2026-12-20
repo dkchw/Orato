@@ -11,6 +11,8 @@
 #include <QJsonDocument>
 #include <QDateTime>
 #include <QRegularExpression>
+#include <QTemporaryDir>
+#include <memory>
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -95,6 +97,69 @@ QByteArray redactBytesIfNeeded(const QByteArray &in, const QStringList &extraLit
     return s.toUtf8();
 }
 
+bool writeLe16(QFile &f, uint16_t v);
+bool writeLe32(QFile &f, uint32_t v);
+bool writeLe64(QFile &f, uint64_t v);
+
+// Streamed fixed-window WAV writer (Phase 7): handles 3-hour takes in < 1 MB RAM!
+bool writeStreamedMixWav(const QString &outPath,
+                         const QString &takeDir,
+                         const TakeManifest &mf,
+                         qint64 totalFrames,
+                         int targetRateHz,
+                         ListenMode mode,
+                         bool useSentMic,
+                         std::atomic<bool> *cancelFlag,
+                         QString *errorOut) {
+    QFile f(outPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot open WAV for export: %1").arg(outPath);
+        return false;
+    }
+
+    const qint64 dataBytes = std::max<qint64>(0, totalFrames) * 2;
+    const uint32_t clampedData = static_cast<uint32_t>(std::min<qint64>(dataBytes, 0xFFFF0000LL));
+    f.write("RIFF", 4);
+    writeLe32(f, 36U + clampedData);
+    f.write("WAVEfmt ", 8);
+    writeLe32(f, 16U);
+    writeLe16(f, 1U); // PCM16
+    writeLe16(f, 1U); // mono
+    writeLe32(f, static_cast<uint32_t>(targetRateHz));
+    writeLe32(f, static_cast<uint32_t>(targetRateHz * 2));
+    writeLe16(f, 2U);
+    writeLe16(f, 16U);
+    f.write("data", 4);
+    writeLe32(f, clampedData);
+
+    const qint64 windowFrames = std::max<qint64>(targetRateHz * 2, 16000); // 2-second fixed window
+    qint64 cursor = 0;
+    while (cursor < totalFrames) {
+        if (cancelFlag && cancelFlag->load()) {
+            f.close();
+            QFile::remove(outPath);
+            if (errorOut) *errorOut = QStringLiteral("Export cancelled.");
+            return false;
+        }
+        const qint64 count = std::min(windowFrames, totalFrames - cursor);
+        QByteArray chunk = ConversationPlayer::renderMixedWindowPcm16(
+            takeDir, mf, cursor, count, targetRateHz, mode, useSentMic, 1.0f);
+        if (chunk.size() != count * 2) {
+            chunk.resize(static_cast<int>(count * 2));
+        }
+        if (f.write(chunk) != chunk.size()) {
+            f.close();
+            QFile::remove(outPath);
+            if (errorOut) *errorOut = QStringLiteral("Write failed during WAV export: %1").arg(outPath);
+            return false;
+        }
+        cursor += count;
+    }
+    f.flush();
+    f.close();
+    return true;
+}
+
 bool writeLe16(QFile &f, uint16_t v) {
     uint8_t b[2] = {uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF)};
     return f.write(reinterpret_cast<const char*>(b), 2) == 2;
@@ -137,7 +202,11 @@ ExportInventory SessionExporter::previewExport(const QString &sessionDir,
     if (options.level == ExportLevel::Study || options.level == ExportLevel::FullArchive) {
         inv.files << "me.wav" << "assistant-played.wav" << "captions-me.vtt"
                   << "captions-assistant.vtt" << "captions-all.vtt"
-                  << "chat.md" << "note.md" << "feedback.json" << "bookmarks.json"
+                  << "chat.md";
+        if (options.includeSessionMarkdown) {
+            inv.files << "note.md";
+        }
+        inv.files << "feedback.json" << "bookmarks.json"
                   << "export-manifest.json";
         inv.estimatedBytes += wavBytes * 2 + 16384;
     }
@@ -172,9 +241,17 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
         return res;
     }
 
-    QString outDir = options.asZip64 ? (destPath + ".staging") : destPath;
-    if (options.asZip64) QDir(outDir).removeRecursively();
-    if (!SecurityUtils::ensurePrivateDir(outDir)) {
+    // Never delete a pre-existing user folder for ZIP64 staging — use an isolated temp dir (Phase 7)!
+    std::unique_ptr<QTemporaryDir> stagingTemp;
+    QString outDir = destPath;
+    if (options.asZip64) {
+        stagingTemp = std::make_unique<QTemporaryDir>(QFileInfo(destPath).absolutePath() + "/.orato-export-XXXXXX");
+        if (!stagingTemp->isValid()) {
+            res.errorMessage = QStringLiteral("Failed to create temporary ZIP64 staging directory.");
+            return res;
+        }
+        outDir = stagingTemp->path();
+    } else if (!SecurityUtils::ensurePrivateDir(outDir)) {
         res.errorMessage = QStringLiteral("Failed to create export directory: %1").arg(outDir);
         return res;
     }
@@ -182,9 +259,12 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
     const qint64 frames = (options.exactFrameCount > 0)
         ? options.exactFrameCount
         : static_cast<qint64>(std::llround(static_cast<double>(mf.durationUs) * options.exportRateHz / 1'000'000.0));
-    AudioFormatSpec exportFmt{options.exportRateHz, 1, QStringLiteral("pcm_s16le"), 2};
 
     auto recordFile = [&](const QString &relPath, const QByteArray &data) -> bool {
+        if (options.cancelFlag && options.cancelFlag->load()) {
+            res.errorMessage = QStringLiteral("Export cancelled.");
+            return false;
+        }
         if (!SecurityUtils::isSafeArchiveEntryName(relPath)) return false;
         QString full = outDir + "/" + relPath;
         QString werr;
@@ -197,10 +277,11 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
         return true;
     };
 
+    if (options.progressCb) options.progressCb(10, QStringLiteral("Rendering conversation mix…"));
+
     // 1. Always export Listen mix: conversation.wav (Mic + Rendered only; NEVER Received tails!)
-    QByteArray convPcm = ConversationPlayer::renderMixedWindowPcm16(
-        takeDir, mf, 0, frames, options.exportRateHz, ListenMode::Both, options.useSentMicForMix, 1.0f);
-    if (!writeLosslessWavFile(outDir + "/conversation.wav", convPcm, exportFmt, &err)) {
+    if (!writeStreamedMixWav(outDir + "/conversation.wav", takeDir, mf, frames, options.exportRateHz,
+                             ListenMode::Both, options.useSentMicForMix, options.cancelFlag, &err)) {
         res.errorMessage = err;
         return res;
     }
@@ -218,35 +299,42 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
         }
     }
 
-    // 2. Study files
+    // 2. Study files (all text formats pass through redactBytesIfNeeded!)
     if (options.level == ExportLevel::Study || options.level == ExportLevel::FullArchive) {
-        QByteArray mePcm = ConversationPlayer::renderMixedWindowPcm16(
-            takeDir, mf, 0, frames, options.exportRateHz, ListenMode::MeOnly, options.useSentMicForMix, 1.0f);
-        if (!writeLosslessWavFile(outDir + "/me.wav", mePcm, exportFmt, &err)) { res.errorMessage = err; return res; }
+        if (options.progressCb) options.progressCb(35, QStringLiteral("Rendering aligned speaker stems…"));
+        if (!writeStreamedMixWav(outDir + "/me.wav", takeDir, mf, frames, options.exportRateHz,
+                                 ListenMode::MeOnly, options.useSentMicForMix, options.cancelFlag, &err)) {
+            res.errorMessage = err;
+            return res;
+        }
         res.writtenFiles.append("me.wav");
         res.sha256ByRelPath["me.wav"] = SecurityUtils::sha256File(outDir + "/me.wav");
 
-        QByteArray asstPcm = ConversationPlayer::renderMixedWindowPcm16(
-            takeDir, mf, 0, frames, options.exportRateHz, ListenMode::AssistantOnly, false, 1.0f);
-        if (!writeLosslessWavFile(outDir + "/assistant-played.wav", asstPcm, exportFmt, &err)) { res.errorMessage = err; return res; }
+        if (!writeStreamedMixWav(outDir + "/assistant-played.wav", takeDir, mf, frames, options.exportRateHz,
+                                 ListenMode::AssistantOnly, false, options.cancelFlag, &err)) {
+            res.errorMessage = err;
+            return res;
+        }
         res.writtenFiles.append("assistant-played.wav");
         res.sha256ByRelPath["assistant-played.wav"] = SecurityUtils::sha256File(outDir + "/assistant-played.wav");
 
-        if (!recordFile("captions-me.vtt", generateVtt(cues, SpeakerRole::Me, false))) return res;
-        if (!recordFile("captions-assistant.vtt", generateVtt(cues, SpeakerRole::Assistant, false))) return res;
-        if (!recordFile("captions-all.vtt", generateVtt(cues, SpeakerRole::Me, true))) return res;
+        if (!recordFile("captions-me.vtt", redactBytesIfNeeded(generateVtt(cues, SpeakerRole::Me, false), options.redactLiterals))) return res;
+        if (!recordFile("captions-assistant.vtt", redactBytesIfNeeded(generateVtt(cues, SpeakerRole::Assistant, false), options.redactLiterals))) return res;
+        if (!recordFile("captions-all.vtt", redactBytesIfNeeded(generateVtt(cues, SpeakerRole::Me, true), options.redactLiterals))) return res;
         if (!recordFile("chat.md", redactBytesIfNeeded(generateChatMarkdown(mf.title, takeMsgs, feedbackRuns, options.includePrivateLocalNotes), options.redactLiterals))) return res;
-        if (!recordFile("note.md", redactBytesIfNeeded(sessionNoteMarkdown.toUtf8(), options.redactLiterals))) return res;
+        if (options.includeSessionMarkdown) {
+            if (!recordFile("note.md", redactBytesIfNeeded(sessionNoteMarkdown.toUtf8(), options.redactLiterals))) return res;
+        }
 
         QJsonArray fbArr;
         for (const auto &r : feedbackRuns) fbArr.append(SecurityUtils::sanitizeJson(r.toJson()));
-        if (!recordFile("feedback.json", QJsonDocument(fbArr).toJson(QJsonDocument::Indented))) return res;
+        if (!recordFile("feedback.json", redactBytesIfNeeded(QJsonDocument(fbArr).toJson(QJsonDocument::Indented), options.redactLiterals))) return res;
 
         QJsonArray bmArr;
         for (const auto &c : cues) {
-            if (c.bookmarked) bmArr.append(c.toJson());
+            if (c.bookmarked) bmArr.append(SecurityUtils::sanitizeJson(c.toJson()));
         }
-        if (!recordFile("bookmarks.json", QJsonDocument(bmArr).toJson(QJsonDocument::Indented))) return res;
+        if (!recordFile("bookmarks.json", redactBytesIfNeeded(QJsonDocument(bmArr).toJson(QJsonDocument::Indented), options.redactLiterals))) return res;
 
         QJsonObject exportMf{
             {"schema", kManifestSchemaVersion},
@@ -259,9 +347,11 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
             {"durationUs", mf.durationUs},
             {"exportRateHz", options.exportRateHz},
             {"framesPerFile", frames},
+            {"textRedactionApplied", !options.redactLiterals.isEmpty()},
+            {"redactionNote", "Text redaction does NOT remove spoken words from WAV audio."},
             {"gaps", mf.toJson()["gaps"]}
         };
-        if (!recordFile("export-manifest.json", QJsonDocument(exportMf).toJson(QJsonDocument::Indented))) return res;
+        if (!recordFile("export-manifest.json", redactBytesIfNeeded(QJsonDocument(exportMf).toJson(QJsonDocument::Indented), options.redactLiterals))) return res;
     }
 
     // 3. Full Archive: include all 4 records, raw events, sanitized provider logs, revisions, usage, settings (NO secrets!), README, checksums
@@ -310,7 +400,7 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
             threadLines.append(QJsonDocument(SecurityUtils::sanitizeJson(m.toJson())).toJson(QJsonDocument::Compact));
             threadLines.append('\n');
         }
-        if (!recordFile("thread/messages.jsonl", threadLines)) return res;
+        if (!recordFile("thread/messages.jsonl", redactBytesIfNeeded(threadLines, options.redactLiterals))) return res;
 
         // Sanitized settings (no secrets, no keys, no tokens)
         QJsonObject safeSettings{
@@ -339,7 +429,7 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
             "- checksums.sha256: integrity hashes for all exported files\n"
         ).arg(mf.title, mf.takeId, formatDurationUs(mf.durationUs), mf.status)
          .arg(options.exportRateHz).arg(frames).toUtf8();
-        if (!recordFile("README.txt", readme)) return res;
+        if (!recordFile("README.txt", redactBytesIfNeeded(readme, options.redactLiterals))) return res;
 
         // Checksums file (excludes checksums.sha256 itself)
         QByteArray checksumLines;
@@ -350,14 +440,14 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
     }
 
     if (options.asZip64) {
+        if (options.progressCb) options.progressCb(85, QStringLiteral("Packaging ZIP64 archive…"));
         QString zerr;
         if (!createZip64FromDirectory(outDir, destPath, &zerr)) {
             res.errorMessage = zerr;
-            QDir(outDir).removeRecursively();
             return res;
         }
-        QDir(outDir).removeRecursively();
     }
+    if (options.progressCb) options.progressCb(100, QStringLiteral("Export complete."));
 
     res.ok = true;
     res.outputPath = destPath;
@@ -367,7 +457,8 @@ ExportResult SessionExporter::exportTake(const QString &sessionDir,
 ExportResult SessionExporter::exportThreadOnly(const QString &sessionDir,
                                                const QString &destDir,
                                                const QString &sessionTitle,
-                                               bool includeLocalNotes) {
+                                               bool includeLocalNotes,
+                                               const QStringList &redactLiterals) {
     ExportResult res;
     if (!SecurityUtils::ensurePrivateDir(destDir)) {
         res.errorMessage = QStringLiteral("Failed to create thread export dir.");
@@ -377,7 +468,7 @@ ExportResult SessionExporter::exportThreadOnly(const QString &sessionDir,
     journal.load();
     auto msgs = journal.messages();
 
-    QByteArray md = generateChatMarkdown(sessionTitle, msgs, {}, includeLocalNotes);
+    QByteArray md = redactBytesIfNeeded(generateChatMarkdown(sessionTitle, msgs, {}, includeLocalNotes), redactLiterals);
     QString err;
     if (!SecurityUtils::writeFileAtomic(destDir + "/chat.md", md, true, &err)) {
         res.errorMessage = err;
@@ -391,7 +482,7 @@ ExportResult SessionExporter::exportThreadOnly(const QString &sessionDir,
         jsonl.append(QJsonDocument(SecurityUtils::sanitizeJson(m.toJson())).toJson(QJsonDocument::Compact));
         jsonl.append('\n');
     }
-    if (!SecurityUtils::writeFileAtomic(destDir + "/messages.jsonl", jsonl, true, &err)) {
+    if (!SecurityUtils::writeFileAtomic(destDir + "/messages.jsonl", redactBytesIfNeeded(jsonl, redactLiterals), true, &err)) {
         res.errorMessage = err;
         return res;
     }

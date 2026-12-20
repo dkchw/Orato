@@ -45,12 +45,22 @@ bool SonioxClient::connectSession(quint64 runGeneration,
                              !m_reconnectTokenInMemory.isEmpty() &&
                              !m_reconnectUrlInMemory.isEmpty();
     if (!doReconnect) {
+        const bool keepExplicitOrigin = m_explicitEpochOrigin;
+        const qint64 explicitOriginUs = m_epochStartTakeUs;
         disconnectImmediately(QStringLiteral("new_session"));
         m_lastSeq = 0;
+        m_highestFinalizedSeq = 0;
         m_clientRequestSeq = 0;
         m_resendWindow.clear();
         m_reconnectTokenInMemory.clear();
         m_reconnectUrlInMemory.clear();
+        if (keepExplicitOrigin) {
+            m_epochStartTakeUs = explicitOriginUs;
+            m_explicitEpochOrigin = false; // consumed for this fresh connection
+        } else {
+            m_epochStartTakeUs = 0;
+            m_explicitEpochOrigin = false;
+        }
     } else {
 #if ORATO_HAS_CLOUD
         if (m_socket) {
@@ -92,6 +102,7 @@ bool SonioxClient::connectSession(quint64 runGeneration,
         m_currentCueEndUs = -1;
         m_confSum = 0.0;
         m_confCount = 0;
+        m_lastError.clear();
     }
 
     m_socket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
@@ -130,7 +141,8 @@ bool SonioxClient::connectSession(quint64 runGeneration,
 
     connect(m_socket, &QWebSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
         QString errMsg = m_socket ? m_socket->errorString() : QStringLiteral("Unknown socket error");
-        emit errorOccurred(m_runGeneration, SecurityUtils::redactSecrets(errMsg));
+        m_lastError = SecurityUtils::redactSecrets(errMsg);
+        emit errorOccurred(m_runGeneration, m_lastError);
     });
 
     QNetworkRequest req(url);
@@ -196,6 +208,15 @@ void SonioxClient::sendReconnectRequest() {
 void SonioxClient::finishGracefully() {
 #if ORATO_HAS_CLOUD
     if (m_socket && m_connected.load()) {
+        // Drain pending queued blocks FIRST so trailing spoken words reach Soniox before EOF!
+        if (m_queue) {
+            SentAudioBlock block;
+            while (m_queue->pop(block)) {
+                if (block.runGeneration == 0 || block.runGeneration == m_runGeneration) {
+                    sendBinaryAudio(block);
+                }
+            }
+        }
         // Soniox spec: empty TEXT frame ends audio stream gracefully
         m_socket->sendTextMessage(QString());
         logSanitized(QStringLiteral("client"), QJsonObject{{"type", "end_of_audio_empty_text_frame"}});
@@ -237,7 +258,7 @@ bool SonioxClient::sendBinaryAudio(const SentAudioBlock &block) {
 #else
     if (!m_socket || !m_connected.load()) return false;
     if (block.runGeneration != 0 && block.runGeneration != m_runGeneration) return false;
-    if (m_epochStartTakeUs == 0 && block.startUs > 0 && m_clientRequestSeq == 0) {
+    if (m_epochStartTakeUs == 0 && !m_explicitEpochOrigin && block.startUs > 0 && m_clientRequestSeq == 0) {
         m_epochStartTakeUs = block.startUs;
     }
 
@@ -298,26 +319,55 @@ void SonioxClient::handleServerMessageJson(const QJsonObject &msg, qint64) {
 
     logSanitized(QStringLiteral("server"), msg);
 
+    qint64 msgSeq = 0;
     if (msg.contains("seq")) {
-        qint64 seq = msg["seq"].toInteger(0);
-        if (seq > 0) m_lastSeq = std::max(m_lastSeq, seq);
+        msgSeq = msg["seq"].toInteger(0);
+        // Ignore duplicate finalized sequence numbers so repeated provider seq never duplicates text (Phase 4)
+        if (msgSeq > 0 && msgSeq <= m_highestFinalizedSeq) {
+            return;
+        }
+        if (msgSeq > 0) m_lastSeq = std::max(m_lastSeq, msgSeq);
     }
 
     if (msg["error_code"].toInt(0) != 0 || msg.contains("error_message")) {
-        emit errorOccurred(m_runGeneration, SecurityUtils::redactSecrets(msg["error_message"].toString("Soniox error")));
+        m_lastError = SecurityUtils::redactSecrets(msg["error_message"].toString("Soniox error"));
+        emit errorOccurred(m_runGeneration, m_lastError);
         return;
     }
 
-    // Parse tokens: append final tokens ONCE, replace entire interim suffix in place
+    // Parse tokens: append final tokens ONCE, replace entire interim suffix in place,
+    // and handle multiple <end>/<fin> endpoints inside ONE message!
     QJsonArray tokens = msg["tokens"].toArray();
     QString interimSuffix;
-    bool endpointHit = false;
+    bool committedFinalInMsg = false;
+
+    auto commitCurrentUtterance = [&](const QString &trailingInterim) {
+        QString committed = (m_finalBuffer + trailingInterim).trimmed();
+        if (!committed.isEmpty()) {
+            if (m_currentCueId.isEmpty()) m_currentCueId = newId("me");
+            double avgConf = m_confCount > 0 ? (m_confSum / m_confCount) : -1.0;
+            emit finalCaptionCommitted(m_runGeneration, m_currentCueId,
+                                       std::max<qint64>(0, m_currentCueStartUs),
+                                       std::max<qint64>(0, m_currentCueEndUs),
+                                       committed, avgConf, m_lastLanguage,
+                                       m_finalWords, m_epochId);
+            committedFinalInMsg = true;
+        }
+        m_currentCueId = newId("me");
+        m_finalBuffer.clear();
+        m_finalWords.clear();
+        m_currentCueStartUs = -1;
+        m_currentCueEndUs = -1;
+        m_confSum = 0.0;
+        m_confCount = 0;
+    };
 
     for (const auto &tv : tokens) {
         QJsonObject tok = tv.toObject();
         QString text = tok["text"].toString();
         if (text == "<end>" || text == "<fin>") {
-            endpointHit = true;
+            commitCurrentUtterance(interimSuffix);
+            interimSuffix.clear();
             continue;
         }
         bool isFinal = tok["is_final"].toBool(false);
@@ -343,36 +393,26 @@ void SonioxClient::handleServerMessageJson(const QJsonObject &msg, qint64) {
         }
     }
 
-    if (m_currentCueId.isEmpty()) m_currentCueId = newId("me");
-    QString combined = m_finalBuffer + interimSuffix;
+    if (committedFinalInMsg && msgSeq > 0) {
+        m_highestFinalizedSeq = std::max(m_highestFinalizedSeq, msgSeq);
+    }
 
-    if (endpointHit || msg["finished"].toBool(false)) {
-        QString committed = combined.trimmed();
-        if (!committed.isEmpty()) {
-            double avgConf = m_confCount > 0 ? (m_confSum / m_confCount) : -1.0;
-            emit finalCaptionCommitted(m_runGeneration, m_currentCueId,
-                                       std::max<qint64>(0, m_currentCueStartUs),
-                                       std::max<qint64>(0, m_currentCueEndUs),
-                                       committed, avgConf, m_lastLanguage,
-                                       m_finalWords, m_epochId);
+    if (msg["finished"].toBool(false)) {
+        commitCurrentUtterance(interimSuffix);
+        if (msgSeq > 0) m_highestFinalizedSeq = std::max(m_highestFinalizedSeq, msgSeq);
+        emit streamFinished(m_runGeneration, m_epochId);
+    } else {
+        if (m_currentCueId.isEmpty()) m_currentCueId = newId("me");
+        QString combined = m_finalBuffer + interimSuffix;
+        if (!combined.isEmpty()) {
+            emit draftCaptionUpdated(m_runGeneration, m_currentCueId,
+                                     std::max<qint64>(0, m_currentCueStartUs),
+                                     std::max<qint64>(0, m_currentCueEndUs),
+                                     combined, m_lastLanguage, m_epochId);
         }
-        // Reset for next utterance
-        m_currentCueId = newId("me");
-        m_finalBuffer.clear();
-        m_finalWords.clear();
-        m_currentCueStartUs = -1;
-        m_currentCueEndUs = -1;
-        m_confSum = 0.0;
-        m_confCount = 0;
-
-        if (msg["finished"].toBool(false)) {
-            emit streamFinished(m_runGeneration, m_epochId);
+        if (msgSeq > 0 && interimSuffix.isEmpty() && !m_finalBuffer.isEmpty()) {
+            m_highestFinalizedSeq = std::max(m_highestFinalizedSeq, msgSeq);
         }
-    } else if (!combined.isEmpty()) {
-        emit draftCaptionUpdated(m_runGeneration, m_currentCueId,
-                                 std::max<qint64>(0, m_currentCueStartUs),
-                                 std::max<qint64>(0, m_currentCueEndUs),
-                                 combined, m_lastLanguage, m_epochId);
     }
 }
 

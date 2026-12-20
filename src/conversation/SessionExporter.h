@@ -4,6 +4,8 @@
 #include <QStringList>
 #include <QList>
 #include <QJsonObject>
+#include <atomic>
+#include <functional>
 #include "ConversationTypes.h"
 
 namespace OratoV2 {
@@ -22,8 +24,11 @@ struct ExportOptions {
     bool asZip64 = false;
     bool useSentMicForMix = false;
     bool includePrivateLocalNotes = false; // default excluded when sharing
+    bool includeSessionMarkdown = false;   // default excluded when sharing (matches preview inventory!)
     QStringList selectedTakeIds; // empty = current take only
-    QStringList redactLiterals;  // optional user redaction list
+    QStringList redactLiterals;  // optional user redaction list (text-only; leaves speech audible)
+    std::atomic<bool> *cancelFlag = nullptr;
+    std::function<void(int percent, const QString &stage)> progressCb;
 };
 
 struct ExportInventory {
@@ -64,7 +69,8 @@ public:
     static ExportResult exportThreadOnly(const QString &sessionDir,
                                          const QString &destDir,
                                          const QString &sessionTitle,
-                                         bool includeLocalNotes = true);
+                                         bool includeLocalNotes = true,
+                                         const QStringList &redactLiterals = {});
 
     // Pure C++ ZIP64 writer (uncompressed STORE mode — fast, lossless for audio, supports >4 GB archives)
     static bool createZip64FromDirectory(const QString &srcDir, const QString &zipPath, QString *errorOut = nullptr);

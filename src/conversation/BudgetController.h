@@ -120,6 +120,12 @@ public:
                                          qint64 estimatedInputTokens,
                                          qint64 maxOutputTokens);
 
+    // Reserve a duration-based cloud STT request (e.g. OpenRouter /api/v1/audio/transcriptions).
+    // Reconciled immediately against usage.cost when the provider responds.
+    ReservationResult reserveSttRequest(const QString &takeId,
+                                        const QString &model,
+                                        qint64 durationSec);
+
     ReservationResult reserveLiveInterval(ServiceKind service,
                                           const QString &takeId,
                                           const QString &provider,

@@ -35,12 +35,18 @@ ResumeDialog::ResumeDialog(ConversationController *controller, QWidget *parent)
     svcLay->addWidget(m_localCheck);
 
     bool hasSophonKey = SecretStore::hasKey(SecretStore::Provider::Sophon);
-    m_voiceCheck = new QCheckBox(tr("Sophon Realtime v2 voice (~$0.168/h · key: %1)").arg(hasSophonKey ? tr("present") : tr("missing")), svcGroup);
+    qint64 sophonRate = (m_controller && m_controller->budget())
+        ? m_controller->budget()->pricingFor(ServiceKind::SophonVoice, m_controller->settings().sophonModel).microUsdPerHour : 0;
+    m_voiceCheck = new QCheckBox(tr("Sophon voice (~%1/h · key: %2)")
+                                     .arg(formatMicroUsd(sophonRate, 3), hasSophonKey ? tr("present") : tr("missing")), svcGroup);
     m_voiceCheck->setChecked(false);
     svcLay->addWidget(m_voiceCheck);
 
     bool hasSonioxKey = SecretStore::hasKey(SecretStore::Provider::Soniox);
-    m_captionsCheck = new QCheckBox(tr("Soniox stt-rt-v6 learner captions (~$0.120/h · key: %1)").arg(hasSonioxKey ? tr("present") : tr("missing")), svcGroup);
+    qint64 sonioxRate = (m_controller && m_controller->budget())
+        ? m_controller->budget()->pricingFor(ServiceKind::SonioxCaptions, m_controller->settings().sonioxModel).microUsdPerHour : 0;
+    m_captionsCheck = new QCheckBox(tr("Soniox live captions (~%1/h · key: %2)")
+                                        .arg(formatMicroUsd(sonioxRate, 3), hasSonioxKey ? tr("present") : tr("missing")), svcGroup);
     m_captionsCheck->setChecked(false);
     svcLay->addWidget(m_captionsCheck);
     root->addWidget(svcGroup);
@@ -397,12 +403,20 @@ AskAiPreviewDialog::AskAiPreviewDialog(ConversationController *controller,
     form->addRow(tr("Max output tokens:"), m_maxTokensSpin);
     root->addLayout(form);
 
-    m_policyLabel = new QLabel(tr("Privacy policy: Zero Data Retention (ZDR) REQUIRED · Data collection DENY · Fail closed if ineligible."), this);
-    m_policyLabel->setStyleSheet("color: #6ee7b7; font-size: 11px;");
+    // Render ACTUAL OpenRouter privacy policy flags (never hardcoded green text — Phase 6!)
+    const bool reqZdr = m_controller ? m_controller->settings().openRouterRequireZdr : true;
+    const bool denyCol = m_controller ? m_controller->settings().openRouterDenyDataCollection : true;
+    const QString policyTxt = tr("Privacy policy: Zero Data Retention (ZDR) %1 · Data collection %2 · Fallbacks denied (fail closed).")
+        .arg(reqZdr ? tr("REQUIRED") : tr("NOT required"),
+             denyCol ? tr("DENY") : tr("ALLOWED"));
+    m_policyLabel = new QLabel(policyTxt, this);
+    m_policyLabel->setStyleSheet((reqZdr && denyCol)
+        ? "color: #6ee7b7; font-size: 11px;"
+        : "color: #fbbf24; font-size: 11px; font-weight: 700;");
     m_policyLabel->setWordWrap(true);
     root->addWidget(m_policyLabel);
 
-    root->addWidget(new QLabel(tr("Context messages to include (uncheck to exclude):"), this));
+    root->addWidget(new QLabel(tr("Context messages to include (click to inspect full text; uncheck to exclude):"), this));
     m_ctxList = new QListWidget(this);
     for (const auto &m : m_context) {
         auto *item = new QListWidgetItem(QString("[%1] %2").arg(toString(m.role).toUpper(), m.text.left(100)), m_ctxList);
@@ -411,6 +425,19 @@ AskAiPreviewDialog::AskAiPreviewDialog(ConversationController *controller,
         item->setCheckState(m.origin == TurnOrigin::TypedLocalNote ? Qt::Unchecked : Qt::Checked);
     }
     root->addWidget(m_ctxList, 1);
+
+    m_ctxPreview = new QPlainTextEdit(this);
+    m_ctxPreview->setReadOnly(true);
+    m_ctxPreview->setMaximumHeight(88);
+    m_ctxPreview->setPlaceholderText(tr("Full outgoing text of the selected context message appears here…"));
+    root->addWidget(m_ctxPreview);
+    connect(m_ctxList, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row >= 0 && row < m_context.size()) m_ctxPreview->setPlainText(m_context[row].text);
+        else m_ctxPreview->clear();
+    });
+    if (m_ctxList->count() > 0) {
+        m_ctxList->setCurrentRow(0);
+    }
 
     m_costLabel = new QLabel(this);
     m_costLabel->setStyleSheet("background: #102a34; border: 1px solid #265161; padding: 8px; border-radius: 6px; font-family: monospace; color: #fbbf24;");
@@ -610,10 +637,16 @@ ExportDialog::ExportDialog(ConversationController *controller, QWidget *parent)
     form->addRow(m_sentMicCheck);
     m_includeLocalNotesCheck = new QCheckBox(tr("Include private Local notes"), this);
     form->addRow(m_includeLocalNotesCheck);
+    m_includeSessionMdCheck = new QCheckBox(tr("Include session Markdown notes (note.md)"), this);
+    form->addRow(m_includeSessionMdCheck);
 
     m_redactEdit = new QLineEdit(this);
-    m_redactEdit->setPlaceholderText(tr("Optional comma-separated terms to redact before sharing"));
-    form->addRow(tr("Redact literals:"), m_redactEdit);
+    m_redactEdit->setPlaceholderText(tr("Optional comma-separated terms to redact in text files"));
+    form->addRow(tr("Redact text literals:"), m_redactEdit);
+    auto *redWarn = new QLabel(tr("Note: Text redaction applies to VTT, JSON, JSONL, and Markdown only — spoken WAV audio remains unchanged."), this);
+    redWarn->setStyleSheet("color: #fbbf24; font-size: 10px;");
+    redWarn->setWordWrap(true);
+    form->addRow(redWarn);
 
     auto *destRow = new QHBoxLayout();
     m_destEdit = new QLineEdit(QDir::homePath() + "/orato-export", this);
@@ -648,6 +681,8 @@ ExportDialog::ExportDialog(ConversationController *controller, QWidget *parent)
 
     connect(m_levelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ExportDialog::updatePreview);
     connect(m_zip64Check, &QCheckBox::toggled, this, &ExportDialog::updatePreview);
+    connect(m_includeSessionMdCheck, &QCheckBox::toggled, this, &ExportDialog::updatePreview);
+    connect(m_includeLocalNotesCheck, &QCheckBox::toggled, this, &ExportDialog::updatePreview);
     updatePreview();
 }
 
@@ -657,6 +692,7 @@ ExportOptions ExportDialog::options() const {
     opt.asZip64 = m_zip64Check->isChecked();
     opt.useSentMicForMix = m_sentMicCheck->isChecked();
     opt.includePrivateLocalNotes = m_includeLocalNotesCheck->isChecked();
+    opt.includeSessionMarkdown = m_includeSessionMdCheck->isChecked();
     for (const auto &t : m_redactEdit->text().split(',', Qt::SkipEmptyParts)) {
         opt.redactLiterals.append(t.trimmed());
     }

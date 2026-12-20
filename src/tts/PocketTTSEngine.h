@@ -54,7 +54,7 @@ private slots:
 
 private:
     void detectEnvironment();
-    void generateViaHttp(const QString &text, const QString &outputPath, const QString &voice);
+    void generateViaHttp(const QString &text, const QString &outputPath, const QString &lang, const QString &voice);
     void generateViaCli(const QString &text, const QString &outputPath, const QString &language, const QString &voice);
 
     QString m_engineDir;

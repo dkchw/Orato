@@ -20,6 +20,17 @@ QString toString(SessionRunState st) {
     return QStringLiteral("IDLE");
 }
 
+QString toString(ServiceState st) {
+    switch (st) {
+        case ServiceState::Off: return QStringLiteral("Off");
+        case ServiceState::Starting: return QStringLiteral("Connecting…");
+        case ServiceState::Ready: return QStringLiteral("Ready");
+        case ServiceState::Stopping: return QStringLiteral("Stopping…");
+        case ServiceState::Failed: return QStringLiteral("Failed");
+    }
+    return QStringLiteral("Off");
+}
+
 ConversationController::ConversationController(BudgetController *budget,
                                                ResourceMonitor *resources,
                                                IClock *clock,
@@ -31,9 +42,53 @@ ConversationController::ConversationController(BudgetController *budget,
     m_timeline = std::make_unique<TimelineIndex>(this);
     m_playout = std::make_unique<PlayoutTracker>(nullptr, this);
     m_player = std::make_unique<ConversationPlayer>(this);
+    m_liveVoiceOutput = std::make_unique<LiveVoiceOutput>(m_clock, this);
+
+    connect(m_liveVoiceOutput.get(), &LiveVoiceOutput::playbackStarted,
+            this, &ConversationController::handleLivePlaybackStarted);
+    connect(m_liveVoiceOutput.get(), &LiveVoiceOutput::playbackProgress,
+            this, &ConversationController::handleLivePlaybackProgress);
+    connect(m_liveVoiceOutput.get(), &LiveVoiceOutput::playbackDrained,
+            this, &ConversationController::handleLivePlaybackDrained);
+    connect(m_liveVoiceOutput.get(), &LiveVoiceOutput::outputError,
+            this, &ConversationController::handleLiveOutputError);
 
     m_watchdogTimer.setInterval(1000);
     connect(&m_watchdogTimer, &QTimer::timeout, this, &ConversationController::tickWatchdog);
+
+    m_closingTimer.setSingleShot(true);
+    m_closingTimer.setInterval(2000);
+    connect(&m_closingTimer, &QTimer::timeout, this, [this]() {
+        if (m_waitingVoiceClose) { m_waitingVoiceClose = false; m_voiceState = ServiceState::Off; }
+        if (m_waitingCaptionsClose) { m_waitingCaptionsClose = false; m_captionsState = ServiceState::Off; }
+        if (m_waitingTextClose) { m_waitingTextClose = false; m_textState = ServiceState::Off; }
+        checkClosingComplete();
+    });
+}
+
+void ConversationController::setCaptureHooks(StartCaptureFn startFn, StopCaptureFn stopFn) {
+    m_startCaptureFn = std::move(startFn);
+    m_stopCaptureFn = std::move(stopFn);
+}
+
+void ConversationController::setVoiceStartHook(StartVoiceFn startFn) {
+    m_startVoiceFn = std::move(startFn);
+}
+
+void ConversationController::setCaptionsStartHook(StartCaptionsFn startFn) {
+    m_startCaptionsFn = std::move(startFn);
+}
+
+bool ConversationController::isVoiceGenValid(quint64 callbackGen) const {
+    return callbackGen == m_voiceGen.load();
+}
+
+bool ConversationController::isCaptionsGenValid(quint64 callbackGen) const {
+    return callbackGen == m_captionsGen.load();
+}
+
+bool ConversationController::isTextGenValid(quint64 callbackGen) const {
+    return callbackGen == m_textGen.load();
 }
 
 ConversationController::~ConversationController() {
@@ -80,7 +135,7 @@ bool ConversationController::openTake(const QString &sessionDir,
         mf.title = title;
         mf.startUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
         mf.updatedUtc = mf.startUtc;
-        mf.status = QStringLiteral("paused");
+        mf.status = QStringLiteral("idle");
         SecurityUtils::writeFileAtomic(m_takeDir + "/manifest.json",
                                        QJsonDocument(mf.toJson()).toJson(QJsonDocument::Indented), true);
     }
@@ -107,6 +162,10 @@ bool ConversationController::openTake(const QString &sessionDir,
 
     m_player->loadTake(m_takeDir, mf);
     m_takeOriginMonoUs = m_clock->monotonicUs() - mf.durationUs;
+    m_accumulatedLiveSec = 0;
+    m_accumulatedVoiceSec = 0;
+    m_accumulatedCaptionsSec = 0;
+    m_responsesWithAudio.clear();
     m_takeOpen = true;
 
     // Opening ALWAYS starts in IdleReview or Sealed — NEVER starts mic or paid connections!
@@ -116,8 +175,22 @@ bool ConversationController::openTake(const QString &sessionDir,
     m_voiceConnected = false;
     m_captionsConnected = false;
     m_textStreaming = false;
+    m_voiceState = ServiceState::Off;
+    m_captionsState = ServiceState::Off;
+    m_localState = ServiceState::Off;
+    m_textState = ServiceState::Off;
+    m_lastVoiceError.clear();
+    m_lastCaptionsError.clear();
+    m_lastLocalError.clear();
+    m_activeRunId.clear();
+    m_activeVoiceEpochId.clear();
+    m_activeCaptionsEpochId.clear();
+    m_activeResponseId.clear();
     m_runState = (mf.status == "sealed") ? SessionRunState::Sealed : SessionRunState::IdleReview;
     m_runGeneration.fetch_add(1);
+    m_voiceGen.store(m_runGeneration.load());
+    m_captionsGen.store(m_runGeneration.load());
+    m_textGen.store(m_runGeneration.load());
 
     emit cuesUpdated();
     emit stateChanged();
@@ -126,15 +199,17 @@ bool ConversationController::openTake(const QString &sessionDir,
 
 void ConversationController::closeTake() {
     if (!m_takeOpen) return;
-    // Stop everything safely first (never auto-resume)
-    if (m_runState == SessionRunState::Live || m_runState == SessionRunState::Closing) {
+    // Stop active work safely first — NEVER mutate an idle, paused, or sealed take!
+    if (hasAnyActiveActivity()) {
         pauseAll(QStringLiteral("take_closed"));
     }
     m_watchdogTimer.stop();
-    if (m_timeline && m_writer) {
-        m_timeline->persistToWriter(m_writer.get());
-    }
+    m_closingTimer.stop();
+    if (m_liveVoiceOutput) m_liveVoiceOutput->flushAll();
     if (m_writer) {
+        if (m_runState != SessionRunState::Sealed && m_timeline) {
+            m_timeline->persistToWriter(m_writer.get());
+        }
         m_writer->stopAndFlush(false);
         m_writer.reset();
     }
@@ -151,9 +226,26 @@ void ConversationController::setCaptionsVisible(bool visible) {
 }
 
 qint64 ConversationController::activeRunElapsedSeconds() const {
+    // Count local-only time as well as cloud time whenever a run is Live (R5)!
     qint64 total = m_accumulatedLiveSec;
-    if (m_runState == SessionRunState::Live && (m_voiceConnected || m_captionsConnected)) {
+    if (m_runState == SessionRunState::Live) {
         total += std::max<qint64>(0, (m_clock->monotonicUs() - m_runStartMonoUs) / 1'000'000LL);
+    }
+    return total;
+}
+
+qint64 ConversationController::activeVoiceElapsedSeconds() const {
+    qint64 total = m_accumulatedVoiceSec;
+    if (m_voiceConnected) {
+        total += std::max<qint64>(0, (m_clock->monotonicUs() - m_voiceStartMonoUs) / 1'000'000LL);
+    }
+    return total;
+}
+
+qint64 ConversationController::activeCaptionsElapsedSeconds() const {
+    qint64 total = m_accumulatedCaptionsSec;
+    if (m_captionsConnected) {
+        total += std::max<qint64>(0, (m_clock->monotonicUs() - m_captionsStartMonoUs) / 1'000'000LL);
     }
     return total;
 }
@@ -191,10 +283,17 @@ QString ConversationController::statusSummaryText() const {
     if (m_localRecordingActive) parts << tr("Recording locally");
     else if (m_runState == SessionRunState::Paused) parts << tr("Recording paused");
 
-    if (m_voiceConnected && m_captionsConnected) parts << tr("Voice + Captions connected");
-    else if (m_voiceConnected) parts << tr("Voice connected · Captions off");
-    else if (m_captionsConnected) parts << tr("Voice off · Captions still connected");
-    else parts << tr("Cloud off");
+    if (m_voiceConnected && m_captionsConnected) {
+        QString vTxt = (m_voiceState == ServiceState::Starting) ? tr("Voice connecting…") : tr("Voice on");
+        QString cTxt = (m_captionsState == ServiceState::Starting) ? tr("Captions connecting…") : tr("Captions on");
+        parts << QString("%1 · %2").arg(vTxt, cTxt);
+    } else if (m_voiceConnected) {
+        parts << ((m_voiceState == ServiceState::Starting) ? tr("Voice connecting… · Captions off") : tr("Voice on · Captions off"));
+    } else if (m_captionsConnected) {
+        parts << ((m_captionsState == ServiceState::Starting) ? tr("Voice off · Captions connecting…") : tr("Voice off · Captions on"));
+    } else {
+        parts << tr("Cloud off");
+    }
 
     if (m_budget) {
         qint64 rate = m_budget->combinedHourlyRateMicroUsd(activeServices());
@@ -218,36 +317,66 @@ bool ConversationController::startWithSelection(const ResumeSelection &sel, QStr
         return false;
     }
 
-    // Reserve budget strictly BEFORE opening any paid connection!
+    const bool needsMic = sel.localRecording || sel.sophonVoice || sel.sonioxCaptions;
+
+    // 1. Verify budget & availability BEFORE starting hardware or sockets!
     ReservationResult voiceRes, capRes;
-    if (sel.sophonVoice) {
-        if (!m_budget) {
-            if (errorOut) *errorOut = tr("Budget controller unavailable.");
+    if (sel.sophonVoice && !m_budget) {
+        if (errorOut) *errorOut = tr("Budget controller unavailable.");
+        return false;
+    }
+    if (sel.sonioxCaptions && !m_budget) {
+        if (errorOut) *errorOut = tr("Budget controller unavailable.");
+        return false;
+    }
+
+    // 2. Confirm microphone REALLY opens BEFORE reserving funds or dispatching paid cloud requests (R3)!
+    if (needsMic && m_startCaptureFn) {
+        QString capErr;
+        if (!m_startCaptureFn(m_takeId, &capErr)) {
+            m_localState = ServiceState::Failed;
+            m_lastLocalError = capErr.isEmpty() ? tr("Microphone could not be opened.") : capErr;
+            if (errorOut) *errorOut = m_lastLocalError;
+            emit serviceStatusChanged(ServiceKind::LocalRecording, ServiceState::Failed, m_lastLocalError);
+            emit warningBanner(m_lastLocalError);
+            emit stateChanged();
             return false;
         }
+    }
+
+    // 3. Reserve budget strictly BEFORE opening any paid connection!
+    if (sel.sophonVoice) {
         voiceRes = m_budget->reserveLiveInterval(ServiceKind::SophonVoice, m_takeId,
                                                  QStringLiteral("sophon"), m_settings.sophonModel);
         if (!voiceRes.allowed) {
+            if (needsMic && m_stopCaptureFn) m_stopCaptureFn(QStringLiteral("budget_denied"));
             if (errorOut) *errorOut = voiceRes.denyReason;
             return false;
         }
     }
     if (sel.sonioxCaptions) {
-        if (!m_budget) {
-            if (errorOut) *errorOut = tr("Budget controller unavailable.");
-            return false;
-        }
         capRes = m_budget->reserveLiveInterval(ServiceKind::SonioxCaptions, m_takeId,
                                                QStringLiteral("soniox"), m_settings.sonioxModel);
         if (!capRes.allowed) {
-            if (!voiceRes.reservationId.isEmpty()) m_budget->releaseReservation(voiceRes.reservationId);
+            if (!voiceRes.reservationId.isEmpty()) m_budget->releaseReservation(voiceRes.reservationId, QStringLiteral("captions_budget_denied"));
+            if (needsMic && m_stopCaptureFn) m_stopCaptureFn(QStringLiteral("budget_denied"));
             if (errorOut) *errorOut = capRes.denyReason;
             return false;
         }
     }
 
-    // Advance run generation for this fresh run
+    // 4. Advance generations & allocate controller-owned run/epoch IDs (never reset take origin!)
+    // Cancel any stale closing timer from a previous pause/stop so it cannot flip live state to Off!
+    m_closingTimer.stop();
+    m_waitingVoiceClose = false;
+    m_waitingCaptionsClose = false;
+    m_waitingTextClose = false;
+
     const quint64 gen = m_runGeneration.fetch_add(1) + 1;
+    m_voiceGen.store(gen);
+    m_captionsGen.store(gen);
+    m_textGen.store(gen);
+    m_activeRunId = newId("run");
     m_writer->start();
 
     if (!m_openPauseGapId.isEmpty()) {
@@ -263,51 +392,111 @@ bool ConversationController::startWithSelection(const ResumeSelection &sel, QStr
     m_idleTimeoutSec = sel.idleTimeoutSeconds;
     m_runStartMonoUs = m_clock->monotonicUs();
     m_lastActivityMonoUs = m_runStartMonoUs;
+    m_lastVoiceError.clear();
+    m_lastCaptionsError.clear();
+    m_lastLocalError.clear();
 
-    if (sel.localRecording || sel.sophonVoice || sel.sonioxCaptions) {
+    if (needsMic) {
         m_localRecordingActive = true;
         m_micActive = true;
         m_micMuted = false;
+        m_localState = ServiceState::Ready;
     }
 
+    QStringList startWarnings;
+    m_fanout->resetForNewEpoch(gen, QString());
+
     if (sel.sophonVoice) {
+        const QString epochId = newId("sophon_ep");
+        // Set active state & epoch BEFORE calling hook so synchronous ready/error callbacks aren't clobbered!
         m_voiceConnected = true;
+        m_voiceStartMonoUs = m_clock->monotonicUs();
         m_activeVoiceReservationId = voiceRes.reservationId;
-        m_activeVoiceEpochId = newId("sophon_ep");
-        ProviderEpoch ep;
-        ep.epochId = m_activeVoiceEpochId;
-        ep.service = ServiceKind::SophonVoice;
-        ep.model = m_settings.sophonModel;
-        ep.startedAtUs = currentTakeUs();
-        ep.startUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
-        ep.status = QStringLiteral("active");
-        ep.continuitySummarySent = sel.sendContinuitySummary;
-        ep.continuitySummaryText = sel.sendContinuitySummary ? sel.continuitySummaryText : QString();
-        m_timeline->addOrUpdateEpoch(ep);
+        m_activeVoiceEpochId = epochId;
+        m_voiceState = m_startVoiceFn ? ServiceState::Starting : ServiceState::Ready;
         m_fanout->setSophonQueueEnabled(true);
-        m_fanout->setSendSilenceWhenMuted(true); // live voice call needs continuity silence when muted
+        m_fanout->setSendSilenceWhenMuted(true);
+
+        bool started = true;
+        QString vErr;
+        if (m_startVoiceFn) {
+            started = m_startVoiceFn(m_voiceGen.load(), epochId, m_takeId, sel, voiceRes.reservationId, &vErr);
+        }
+        if (!started) {
+            m_voiceConnected = false;
+            m_activeVoiceReservationId.clear();
+            m_activeVoiceEpochId.clear();
+            m_fanout->setSophonQueueEnabled(false);
+            m_fanout->setSendSilenceWhenMuted(false);
+            m_budget->releaseReservation(voiceRes.reservationId, QStringLiteral("voice_start_failed"));
+            m_voiceState = ServiceState::Failed;
+            m_lastVoiceError = vErr.isEmpty() ? tr("Sophon voice failed to start.") : vErr;
+            startWarnings.append(m_lastVoiceError);
+            emit serviceStatusChanged(ServiceKind::SophonVoice, ServiceState::Failed, m_lastVoiceError);
+        } else if (m_voiceConnected) {
+            ProviderEpoch ep;
+            ep.epochId = epochId;
+            ep.service = ServiceKind::SophonVoice;
+            ep.model = m_settings.sophonModel;
+            ep.startedAtUs = currentTakeUs();
+            ep.startUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
+            ep.status = QStringLiteral("active");
+            ep.continuitySummarySent = sel.sendContinuitySummary;
+            ep.continuitySummaryText = sel.sendContinuitySummary ? sel.continuitySummaryText : QString();
+            m_timeline->addOrUpdateEpoch(ep);
+            emit serviceStatusChanged(ServiceKind::SophonVoice, m_voiceState, QString());
+        }
     }
 
     if (sel.sonioxCaptions) {
+        const QString epochId = newId("soniox_ep");
+        // Set active state & epoch BEFORE calling hook so synchronous ready/error callbacks aren't clobbered!
         m_captionsConnected = true;
+        m_captionsStartMonoUs = m_clock->monotonicUs();
         m_activeCaptionsReservationId = capRes.reservationId;
-        m_activeCaptionsEpochId = newId("soniox_ep");
-        ProviderEpoch ep;
-        ep.epochId = m_activeCaptionsEpochId;
-        ep.service = ServiceKind::SonioxCaptions;
-        ep.model = m_settings.sonioxModel;
-        ep.startedAtUs = currentTakeUs();
-        ep.startUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
-        ep.status = QStringLiteral("active");
-        m_timeline->addOrUpdateEpoch(ep);
+        m_activeCaptionsEpochId = epochId;
+        m_captionsState = m_startCaptionsFn ? ServiceState::Starting : ServiceState::Ready;
         m_fanout->setSonioxQueueEnabled(true);
+
+        bool started = true;
+        QString cErr;
+        if (m_startCaptionsFn) {
+            started = m_startCaptionsFn(m_captionsGen.load(), epochId, m_takeId, sel, capRes.reservationId, &cErr);
+        }
+        if (!started) {
+            m_captionsConnected = false;
+            m_activeCaptionsReservationId.clear();
+            m_activeCaptionsEpochId.clear();
+            m_fanout->setSonioxQueueEnabled(false);
+            m_budget->releaseReservation(capRes.reservationId, QStringLiteral("captions_start_failed"));
+            m_captionsState = ServiceState::Failed;
+            m_lastCaptionsError = cErr.isEmpty() ? tr("Soniox captions failed to start.") : cErr;
+            startWarnings.append(m_lastCaptionsError);
+            emit serviceStatusChanged(ServiceKind::SonioxCaptions, ServiceState::Failed, m_lastCaptionsError);
+        } else if (m_captionsConnected) {
+            ProviderEpoch ep;
+            ep.epochId = epochId;
+            ep.service = ServiceKind::SonioxCaptions;
+            ep.model = m_settings.sonioxModel;
+            ep.startedAtUs = currentTakeUs();
+            ep.startUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
+            ep.status = QStringLiteral("active");
+            m_timeline->addOrUpdateEpoch(ep);
+            emit serviceStatusChanged(ServiceKind::SonioxCaptions, m_captionsState, QString());
+        }
     }
 
-    m_fanout->resetForNewEpoch(gen, m_activeVoiceEpochId.isEmpty() ? m_activeCaptionsEpochId : m_activeVoiceEpochId);
+    if (!m_localRecordingActive && !m_voiceConnected && !m_captionsConnected && !sel.openRouterTextOnly) {
+        if (errorOut) *errorOut = startWarnings.join(QStringLiteral("\n"));
+        emit stateChanged();
+        return false;
+    }
+
     m_runState = SessionRunState::Live;
     m_writer->updateManifestMetadata([](TakeManifest &m) { m.status = QStringLiteral("open"); });
 
     recordEvent(QStringLiteral("run_started"), QJsonObject{
+        {"runId", m_activeRunId},
         {"localRecording", m_localRecordingActive},
         {"voice", m_voiceConnected},
         {"captions", m_captionsConnected},
@@ -315,23 +504,35 @@ bool ConversationController::startWithSelection(const ResumeSelection &sel, QStr
         {"autoRenewal", m_allowAutoRenewal}
     });
 
+    if (!startWarnings.isEmpty()) {
+        emit warningBanner(startWarnings.join(QStringLiteral(" · ")));
+    }
+
     m_watchdogTimer.start();
     emit stateChanged();
     return true;
 }
 
 void ConversationController::stopReply() {
-    // Immediately silence output, purge queued sound, fence active response ID, keep partial text!
+    // Immediately silence live voice output & saved player, purge queued sound, keep partial text!
     m_player->pause();
     if (!m_activeResponseId.isEmpty()) {
-        qint64 played = m_playout->renderedFrameCount(m_activeResponseId);
-        PlayoutInterval pi = m_playout->cancelResponse(m_activeResponseId, played, true, QStringLiteral("stop_reply"));
+        bool unc = false;
+        qint64 consumed = m_liveVoiceOutput
+            ? m_liveVoiceOutput->cancelResponse(m_activeResponseId, &unc)
+            : m_playout->renderedFrameCount(m_activeResponseId);
+        if (consumed == 0 && m_playout->renderedFrameCount(m_activeResponseId) > 0) {
+            consumed = m_playout->renderedFrameCount(m_activeResponseId);
+        }
+        PlayoutInterval pi = m_playout->cancelResponse(m_activeResponseId, consumed, unc, QStringLiteral("stop_reply"));
         if (m_timeline) m_timeline->addPlayoutInterval(pi);
         recordEvent(QStringLiteral("stop_reply"), QJsonObject{{"playedFrames", pi.playedFrameCount}, {"discardedFrames", pi.discardedFrameCount}}, QString(), m_activeResponseId);
         emit cancelReplyAdapterRequested(m_activeResponseId);
+        m_playout->releaseResponseBuffers(m_activeResponseId);
         m_activeResponseId.clear();
     }
     if (m_textStreaming) {
+        m_textGen.fetch_add(1);
         if (!m_activeTextMessageId.isEmpty() && m_journal) {
             ThreadMessage msg;
             if (m_journal->messageById(m_activeTextMessageId, msg)) {
@@ -342,6 +543,7 @@ void ConversationController::stopReply() {
         }
         m_textStreaming = false;
         m_waitingTextClose = false;
+        m_textState = ServiceState::Off;
         emit cancelTextAdapterRequested();
     }
     if (m_voiceConnected || m_captionsConnected) {
@@ -374,82 +576,95 @@ void ConversationController::setMicMuted(bool muted) {
     emit stateChanged();
 }
 
+void ConversationController::closeEpochRecord(const QString &epochId, const QString &reason) {
+    if (epochId.isEmpty() || !m_timeline) return;
+    for (auto ep : m_timeline->epochs()) {
+        if (ep.epochId == epochId) {
+            ep.endedAtUs = currentTakeUs();
+            ep.endUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
+            ep.status = QStringLiteral("closed");
+            ep.disconnectReason = reason;
+            m_timeline->addOrUpdateEpoch(ep);
+            break;
+        }
+    }
+}
+
 void ConversationController::turnVoiceOff(const QString &reason) {
-    if (!m_voiceConnected) return;
-    m_runGeneration.fetch_add(1);
+    if (!m_voiceConnected && m_voiceState != ServiceState::Starting) return;
+    // Invalidate ONLY Sophon's generation so Soniox captions stay healthy (R4)!
+    m_voiceGen.fetch_add(1);
     m_allowAutoRenewal = false;
-    m_allowReconnect = false;
     m_voiceConnected = false;
     m_waitingVoiceClose = true;
+    m_voiceState = ServiceState::Stopping;
     m_hasPendingCharges = true;
+    if (m_liveVoiceOutput) m_liveVoiceOutput->flushAll();
+    if (!m_activeResponseId.isEmpty()) {
+        qint64 consumed = m_playout->renderedFrameCount(m_activeResponseId);
+        PlayoutInterval pi = m_playout->cancelResponse(m_activeResponseId, consumed, true, reason);
+        if (m_timeline) m_timeline->addPlayoutInterval(pi);
+        m_playout->releaseResponseBuffers(m_activeResponseId);
+        m_activeResponseId.clear();
+    }
     if (m_fanout) {
         m_fanout->setSophonQueueEnabled(false);
         m_fanout->setSendSilenceWhenMuted(false);
     }
+    const qint64 vElapsed = activeVoiceElapsedSeconds();
+    m_accumulatedVoiceSec = vElapsed;
     if (!m_activeVoiceReservationId.isEmpty() && m_budget) {
-        qint64 elapsed = activeRunElapsedSeconds();
         m_budget->markPending(m_activeVoiceReservationId,
-                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SophonVoice}) * elapsed / 3600,
-                              static_cast<double>(elapsed));
+                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SophonVoice}) * vElapsed / 3600,
+                              static_cast<double>(vElapsed));
+        m_activeVoiceReservationId.clear();
     }
-    if (!m_activeVoiceEpochId.isEmpty()) {
-        for (auto ep : m_timeline->epochs()) {
-            if (ep.epochId == m_activeVoiceEpochId) {
-                ep.endedAtUs = currentTakeUs();
-                ep.endUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
-                ep.status = QStringLiteral("closed");
-                ep.disconnectReason = reason;
-                m_timeline->addOrUpdateEpoch(ep);
-                break;
-            }
-        }
-        m_activeVoiceEpochId.clear();
-    }
+    closeEpochRecord(m_activeVoiceEpochId, reason);
+    m_activeVoiceEpochId.clear();
     recordEvent(QStringLiteral("voice_off"), QJsonObject{{"reason", reason}});
+    emit serviceStatusChanged(ServiceKind::SophonVoice, ServiceState::Stopping, QString());
     emit stopVoiceAdapterRequested(reason);
+    m_closingTimer.start();
     emit stateChanged();
 }
 
 void ConversationController::turnCaptionsOff(const QString &reason) {
-    if (!m_captionsConnected) return;
-    m_runGeneration.fetch_add(1);
+    if (!m_captionsConnected && m_captionsState != ServiceState::Starting) return;
+    // Invalidate ONLY Soniox's generation so Sophon voice stays healthy (R4)!
+    m_captionsGen.fetch_add(1);
     m_captionsConnected = false;
     m_waitingCaptionsClose = true;
+    m_captionsState = ServiceState::Stopping;
     m_hasPendingCharges = true;
     if (m_fanout) m_fanout->setSonioxQueueEnabled(false);
+    const qint64 cElapsed = activeCaptionsElapsedSeconds();
+    m_accumulatedCaptionsSec = cElapsed;
     if (!m_activeCaptionsReservationId.isEmpty() && m_budget) {
-        qint64 elapsed = activeRunElapsedSeconds();
         m_budget->markPending(m_activeCaptionsReservationId,
-                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SonioxCaptions}) * elapsed / 3600,
-                              static_cast<double>(elapsed));
+                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SonioxCaptions}) * cElapsed / 3600,
+                              static_cast<double>(cElapsed));
+        m_activeCaptionsReservationId.clear();
     }
-    if (!m_activeCaptionsEpochId.isEmpty()) {
-        for (auto ep : m_timeline->epochs()) {
-            if (ep.epochId == m_activeCaptionsEpochId) {
-                ep.endedAtUs = currentTakeUs();
-                ep.endUtc = m_clock->utcNow().toString(Qt::ISODateWithMs);
-                ep.status = QStringLiteral("closed");
-                ep.disconnectReason = reason;
-                m_timeline->addOrUpdateEpoch(ep);
-                break;
-            }
-        }
-        m_activeCaptionsEpochId.clear();
-    }
+    closeEpochRecord(m_activeCaptionsEpochId, reason);
+    m_activeCaptionsEpochId.clear();
     recordEvent(QStringLiteral("captions_off"), QJsonObject{{"reason", reason}});
+    emit serviceStatusChanged(ServiceKind::SonioxCaptions, ServiceState::Stopping, QString());
     emit stopCaptionsAdapterRequested(reason);
+    m_closingTimer.start();
     emit stateChanged();
 }
 
 void ConversationController::stopCloud(const QString &reason) {
-    // Fence run generation FIRST before any network or disk work!
-    m_runGeneration.fetch_add(1);
+    // Fence all cloud service generations FIRST before any network or disk work!
+    m_voiceGen.fetch_add(1);
+    m_captionsGen.fetch_add(1);
+    m_textGen.fetch_add(1);
     m_allowAutoRenewal = false;
     m_allowReconnect = false;
 
-    bool hadVoice = m_voiceConnected;
-    bool hadCap = m_captionsConnected;
-    bool hadText = m_textStreaming;
+    const bool hadVoice = m_voiceConnected || m_voiceState == ServiceState::Starting;
+    const bool hadCap = m_captionsConnected || m_captionsState == ServiceState::Starting;
+    const bool hadText = m_textStreaming;
 
     if (hadVoice) turnVoiceOff(reason);
     if (hadCap) turnCaptionsOff(reason);
@@ -458,43 +673,72 @@ void ConversationController::stopCloud(const QString &reason) {
         m_waitingTextClose = false;
     }
     if (m_fanout) m_fanout->purgeAllProviderQueues();
+    if (m_liveVoiceOutput) m_liveVoiceOutput->flushAll();
 
-    // Crucial rule: preserve an already-active LOCAL recording!
+    // Crucial rule: preserve an already-active LOCAL recording WITHOUT stopping/restarting AudioRecorder!
     if (m_localRecordingActive) {
         recordEvent(QStringLiteral("cloud_stopped_local_continues"), QJsonObject{{"reason", reason}});
         emit warningBanner(tr("Cloud stopped. Recording locally continues — intervening audio will NOT be uploaded automatically."));
-    } else {
+    } else if (m_runState == SessionRunState::Live) {
         m_runState = SessionRunState::Paused;
     }
 
-    emit stopAllAdaptersRequested(reason);
+    emit stopCloudAdaptersRequested(reason);
     emit stateChanged();
 }
 
 void ConversationController::pauseAll(const QString &reason) {
-    // STOP WINS EVERY RACE: invalidate generation, cancel renewals/retries, purge queues FIRST!
+    if (!m_takeOpen) return;
+
+    // R2: Pausing a sealed, idle, or already-paused take with NO active activity MUST NOT overwrite status or add gaps!
+    const bool hadActive = hasAnyActiveActivity();
+    if (m_runState == SessionRunState::Sealed) {
+        if (m_textStreaming) {
+            m_textGen.fetch_add(1);
+            m_textStreaming = false;
+            emit cancelTextAdapterRequested();
+        }
+        return;
+    }
+    if (!hadActive) {
+        return;
+    }
+
+    // STOP WINS EVERY RACE: invalidate ALL generations, cancel renewals/retries, purge queues FIRST!
     m_runGeneration.fetch_add(1);
+    m_voiceGen.fetch_add(1);
+    m_captionsGen.fetch_add(1);
+    m_textGen.fetch_add(1);
     m_allowAutoRenewal = false;
     m_allowReconnect = false;
 
-    if (m_runState == SessionRunState::Live && (m_voiceConnected || m_captionsConnected)) {
+    if (m_runState == SessionRunState::Live) {
         m_accumulatedLiveSec += std::max<qint64>(0, (m_clock->monotonicUs() - m_runStartMonoUs) / 1'000'000LL);
     }
 
     const bool hadRemote = m_voiceConnected || m_captionsConnected || m_textStreaming;
-    if (m_voiceConnected) {
+    if (m_voiceConnected || m_voiceState == ServiceState::Starting) {
+        m_accumulatedVoiceSec += m_voiceConnected ? std::max<qint64>(0, (m_clock->monotonicUs() - m_voiceStartMonoUs) / 1'000'000LL) : 0;
         m_waitingVoiceClose = true;
         m_voiceConnected = false;
+        m_voiceState = ServiceState::Stopping;
         m_hasPendingCharges = true;
+        closeEpochRecord(m_activeVoiceEpochId, reason);
+        m_activeVoiceEpochId.clear();
     }
-    if (m_captionsConnected) {
+    if (m_captionsConnected || m_captionsState == ServiceState::Starting) {
+        m_accumulatedCaptionsSec += m_captionsConnected ? std::max<qint64>(0, (m_clock->monotonicUs() - m_captionsStartMonoUs) / 1'000'000LL) : 0;
         m_waitingCaptionsClose = true;
         m_captionsConnected = false;
+        m_captionsState = ServiceState::Stopping;
         m_hasPendingCharges = true;
+        closeEpochRecord(m_activeCaptionsEpochId, reason);
+        m_activeCaptionsEpochId.clear();
     }
     if (m_textStreaming) {
         m_waitingTextClose = true;
         m_textStreaming = false;
+        m_textState = ServiceState::Off;
         if (!m_activeTextMessageId.isEmpty() && m_journal) {
             ThreadMessage msg;
             if (m_journal->messageById(m_activeTextMessageId, msg)) {
@@ -506,22 +750,25 @@ void ConversationController::pauseAll(const QString &reason) {
         emit cancelTextAdapterRequested();
     }
 
-    if (m_activeVoiceReservationId.size() > 0 && m_budget) {
+    if (!m_activeVoiceReservationId.isEmpty() && m_budget) {
         m_budget->markPending(m_activeVoiceReservationId,
-                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SophonVoice}) * activeRunElapsedSeconds() / 3600,
-                              static_cast<double>(activeRunElapsedSeconds()));
+                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SophonVoice}) * m_accumulatedVoiceSec / 3600,
+                              static_cast<double>(m_accumulatedVoiceSec));
         m_activeVoiceReservationId.clear();
     }
-    if (m_activeCaptionsReservationId.size() > 0 && m_budget) {
+    if (!m_activeCaptionsReservationId.isEmpty() && m_budget) {
         m_budget->markPending(m_activeCaptionsReservationId,
-                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SonioxCaptions}) * activeRunElapsedSeconds() / 3600,
-                              static_cast<double>(activeRunElapsedSeconds()));
+                              m_budget->combinedHourlyRateMicroUsd({ServiceKind::SonioxCaptions}) * m_accumulatedCaptionsSec / 3600,
+                              static_cast<double>(m_accumulatedCaptionsSec));
         m_activeCaptionsReservationId.clear();
     }
 
     m_micActive = false;
     m_localRecordingActive = false;
+    m_localState = ServiceState::Off;
+    if (m_stopCaptureFn) m_stopCaptureFn(reason);
     m_player->pause();
+    if (m_liveVoiceOutput) m_liveVoiceOutput->flushAll();
     m_playout->cancelAllActive(reason);
     if (m_fanout) {
         m_fanout->setSophonQueueEnabled(false);
@@ -543,27 +790,104 @@ void ConversationController::pauseAll(const QString &reason) {
     }
 
     m_runState = hadRemote ? SessionRunState::Closing : SessionRunState::Paused;
+    if (hadRemote) m_closingTimer.start();
     emit stopAllAdaptersRequested(reason);
     emit stateChanged();
 }
 
 void ConversationController::notifyRemoteServiceClosed(ServiceKind service) {
-    if (service == ServiceKind::SophonVoice) m_waitingVoiceClose = false;
-    if (service == ServiceKind::SonioxCaptions) m_waitingCaptionsClose = false;
-    if (service == ServiceKind::OpenRouterText) m_waitingTextClose = false;
+    if (service == ServiceKind::SophonVoice) {
+        // Unexpected remote drop while still marked live -> fail truthfully & stop billing!
+        if (m_voiceConnected && !m_waitingVoiceClose) {
+            notifyServiceError(ServiceKind::SophonVoice, 0, tr("Voice connection closed by server."));
+            return;
+        }
+        m_waitingVoiceClose = false;
+        if (!m_voiceConnected && m_voiceState != ServiceState::Failed) m_voiceState = ServiceState::Off;
+    }
+    if (service == ServiceKind::SonioxCaptions) {
+        if (m_captionsConnected && !m_waitingCaptionsClose) {
+            notifyServiceError(ServiceKind::SonioxCaptions, 0, tr("Captions connection closed by server."));
+            return;
+        }
+        m_waitingCaptionsClose = false;
+        if (!m_captionsConnected && m_captionsState != ServiceState::Failed) m_captionsState = ServiceState::Off;
+    }
+    if (service == ServiceKind::OpenRouterText) {
+        m_waitingTextClose = false;
+        if (!m_textStreaming) m_textState = ServiceState::Off;
+    }
     checkClosingComplete();
 }
 
 void ConversationController::checkClosingComplete() {
     if (m_runState == SessionRunState::Closing &&
         !m_waitingVoiceClose && !m_waitingCaptionsClose && !m_waitingTextClose) {
+        m_closingTimer.stop();
         m_runState = SessionRunState::Paused;
         emit stateChanged();
     }
 }
 
+void ConversationController::notifyServiceReady(ServiceKind service, const QString &epochId) {
+    if (service == ServiceKind::SophonVoice && m_voiceConnected &&
+        (epochId.isEmpty() || epochId == m_activeVoiceEpochId)) {
+        m_voiceState = ServiceState::Ready;
+        emit serviceStatusChanged(service, m_voiceState, QString());
+        emit stateChanged();
+    } else if (service == ServiceKind::SonioxCaptions && m_captionsConnected &&
+               (epochId.isEmpty() || epochId == m_activeCaptionsEpochId)) {
+        m_captionsState = ServiceState::Ready;
+        emit serviceStatusChanged(service, m_captionsState, QString());
+        emit stateChanged();
+    }
+}
+
+void ConversationController::notifyServiceError(ServiceKind service, quint64 callbackGen, const QString &message) {
+    if (service == ServiceKind::SophonVoice) {
+        if (callbackGen != 0 && !isVoiceGenValid(callbackGen)) return;
+        m_voiceConnected = false;
+        m_waitingVoiceClose = false;
+        m_voiceState = ServiceState::Failed;
+        m_lastVoiceError = message;
+        if (m_fanout) {
+            m_fanout->setSophonQueueEnabled(false);
+            m_fanout->setSendSilenceWhenMuted(false);
+        }
+        if (m_liveVoiceOutput) m_liveVoiceOutput->flushAll();
+        if (!m_activeVoiceReservationId.isEmpty() && m_budget) {
+            m_budget->markPending(m_activeVoiceReservationId, 0, static_cast<double>(activeVoiceElapsedSeconds()));
+            m_activeVoiceReservationId.clear();
+        }
+        closeEpochRecord(m_activeVoiceEpochId, QStringLiteral("error: ") + message);
+        m_activeVoiceEpochId.clear();
+        emit serviceStatusChanged(service, m_voiceState, message);
+        emit warningBanner(tr("Voice disconnected: %1").arg(message));
+        emit stateChanged();
+    } else if (service == ServiceKind::SonioxCaptions) {
+        if (callbackGen != 0 && !isCaptionsGenValid(callbackGen)) return;
+        m_captionsConnected = false;
+        m_waitingCaptionsClose = false;
+        m_captionsState = ServiceState::Failed;
+        m_lastCaptionsError = message;
+        if (m_fanout) m_fanout->setSonioxQueueEnabled(false);
+        if (!m_activeCaptionsReservationId.isEmpty() && m_budget) {
+            m_budget->markPending(m_activeCaptionsReservationId, 0, static_cast<double>(activeCaptionsElapsedSeconds()));
+            m_activeCaptionsReservationId.clear();
+        }
+        closeEpochRecord(m_activeCaptionsEpochId, QStringLiteral("error: ") + message);
+        m_activeCaptionsEpochId.clear();
+        emit serviceStatusChanged(service, m_captionsState, message);
+        emit warningBanner(tr("Captions disconnected: %1").arg(message));
+        emit stateChanged();
+    }
+}
+
 void ConversationController::notifyQueuedRetryReceived(quint64 retryRunGen, ServiceKind service) {
-    if (retryRunGen != m_runGeneration.load()) {
+    const bool validGen = (service == ServiceKind::SophonVoice) ? isVoiceGenValid(retryRunGen)
+                        : (service == ServiceKind::SonioxCaptions) ? isCaptionsGenValid(retryRunGen)
+                        : (retryRunGen == m_runGeneration.load());
+    if (!validGen) {
         emit lateCallbackFenced(retryRunGen, QStringLiteral("retry_") + toString(service));
         return;
     }
@@ -573,25 +897,37 @@ void ConversationController::notifyQueuedRetryReceived(quint64 retryRunGen, Serv
 }
 
 void ConversationController::endAndSave() {
-    pauseAll(QStringLiteral("end_and_save"));
+    if (!m_takeOpen || m_runState == SessionRunState::Sealed) return;
+    if (hasAnyActiveActivity()) {
+        pauseAll(QStringLiteral("end_and_save"));
+    }
+    m_closingTimer.stop();
     m_waitingVoiceClose = false;
     m_waitingCaptionsClose = false;
     m_waitingTextClose = false;
     m_openPauseGapId.clear();
 
+    bool durableOk = true;
     if (m_writer) {
         m_timeline->persistToWriter(m_writer.get());
         m_writer->stopAndFlush(true);
-        TakeManifest mf = m_writer->manifest();
-        m_player->loadTake(m_takeDir, mf);
+        durableOk = !m_writer->hasFatalDiskError();
+        if (durableOk) {
+            TakeManifest mf = m_writer->manifest();
+            m_player->loadTake(m_takeDir, mf);
+        }
     }
-    m_runState = SessionRunState::Sealed;
+    if (durableOk) {
+        m_runState = SessionRunState::Sealed;
+    } else {
+        m_runState = SessionRunState::Paused;
+        emit warningBanner(tr("Could not seal take due to a disk error. Your partial data remains paused for retry."));
+    }
     emit stateChanged();
 }
 
 void ConversationController::onSystemLockOrSuspend() {
-    if (m_settings.pauseOnLockOrSuspend &&
-        (m_runState == SessionRunState::Live || m_localRecordingActive || m_voiceConnected || m_captionsConnected)) {
+    if (m_settings.pauseOnLockOrSuspend && hasAnyActiveActivity()) {
         pauseAll(QStringLiteral("system_lock_or_suspend"));
     }
 }
@@ -599,28 +935,30 @@ void ConversationController::onSystemLockOrSuspend() {
 void ConversationController::tickWatchdog() {
     if (m_runState != SessionRunState::Live) return;
 
-    // Update elapsed duration for active paid streams
+    // Update elapsed duration for active paid streams using independent billing clocks
     qint64 elapsed = activeRunElapsedSeconds();
     if (m_budget) {
         if (m_voiceConnected && !m_activeVoiceReservationId.isEmpty()) {
-            m_budget->recordActiveStreamElapsed(m_activeVoiceReservationId, ServiceKind::SophonVoice, elapsed);
+            m_budget->recordActiveStreamElapsed(m_activeVoiceReservationId, ServiceKind::SophonVoice, activeVoiceElapsedSeconds());
         }
         if (m_captionsConnected && !m_activeCaptionsReservationId.isEmpty()) {
-            m_budget->recordActiveStreamElapsed(m_activeCaptionsReservationId, ServiceKind::SonioxCaptions, elapsed);
+            m_budget->recordActiveStreamElapsed(m_activeCaptionsReservationId, ServiceKind::SonioxCaptions, activeCaptionsElapsedSeconds());
         }
-        QString reason;
-        if (m_budget->shouldCutoffNow(m_takeId, activeServices(), elapsed, &reason)) {
-            if (m_keepLocalOnBudgetCutoff && m_localRecordingActive) {
-                stopCloud(QStringLiteral("budget_cutoff: ") + reason);
-            } else {
-                pauseAll(QStringLiteral("budget_cutoff: ") + reason);
+        if (m_voiceConnected || m_captionsConnected) {
+            QString reason;
+            if (m_budget->shouldCutoffNow(m_takeId, activeServices(), elapsed, &reason)) {
+                if (m_keepLocalOnBudgetCutoff && m_localRecordingActive) {
+                    stopCloud(QStringLiteral("budget_cutoff: ") + reason);
+                } else {
+                    pauseAll(QStringLiteral("budget_cutoff: ") + reason);
+                }
+                emit warningBanner(tr("Budget/time cutoff reached: %1").arg(reason));
+                return;
             }
-            emit warningBanner(tr("Budget/time cutoff reached: %1").arg(reason));
-            return;
         }
     }
 
-    // Timer / wall-clock stop deadline
+    // Timer / wall-clock stop deadline (now applies to local-only runs too — R5!)
     qint64 rem = remainingTimerSeconds();
     if (rem == 0) {
         pauseAll(QStringLiteral("timer_expired"));
@@ -628,8 +966,8 @@ void ConversationController::tickWatchdog() {
         return;
     }
 
-    // Idle countdown
-    if (m_idleTimeoutSec > 0 && (m_voiceConnected || m_captionsConnected)) {
+    // Idle countdown (only resets on speech activity or user actions, NEVER on silent blocks!)
+    if (m_idleTimeoutSec > 0 && (m_voiceConnected || m_captionsConnected || m_localRecordingActive)) {
         qint64 idleSec = (m_clock->monotonicUs() - m_lastActivityMonoUs) / 1'000'000LL;
         if (idleSec >= m_idleTimeoutSec) {
             pauseAll(QStringLiteral("idle_timeout"));
@@ -640,10 +978,12 @@ void ConversationController::tickWatchdog() {
     emit stateChanged();
 }
 
-void ConversationController::onRawMicBlock(const QByteArray &pcmBytes, const AudioFormatSpec &format, qint64 monoUs) {
+void ConversationController::onRawMicBlock(const QByteArray &pcmBytes, const AudioFormatSpec &format, qint64 monoUs, bool hasSignal) {
     if (!m_takeOpen || !m_localRecordingActive || !m_fanout) return;
     qint64 startUs = (monoUs >= 0) ? monoUs : currentTakeUs();
-    m_lastActivityMonoUs = m_clock->monotonicUs();
+    if (hasSignal && !m_micMuted) {
+        m_lastActivityMonoUs = m_clock->monotonicUs();
+    }
     m_fanout->pushMicBlock(pcmBytes, format, startUs, m_activeVoiceEpochId);
 }
 
@@ -653,26 +993,140 @@ bool ConversationController::onAssistantAudioChunk(quint64 callbackRunGen,
                                                    const QByteArray &pcmBytes,
                                                    const AudioFormatSpec &format,
                                                    qint64 receivedAtUs,
-                                                   int seq) {
+                                                   int seq,
+                                                   const QString &targetTakeId) {
+    // Ownership guard: never mutate the active take for a chunk from a different take!
+    if (!targetTakeId.isEmpty() && targetTakeId != m_takeId) {
+        emit lateCallbackFenced(callbackRunGen, QStringLiteral("assistant_audio_wrong_take"));
+        return false;
+    }
     // Always archive received audio even if late/fenced!
     bool allowPlay = m_playout->recordReceivedChunk(responseId, epochId, pcmBytes, format, receivedAtUs, seq);
-    if (callbackRunGen != m_runGeneration.load()) {
+    if (!isVoiceGenValid(callbackRunGen)) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("assistant_audio"));
         return false;
     }
     if (allowPlay) {
         m_activeResponseId = responseId;
+        m_responsesWithAudio.insert(responseId);
         m_lastActivityMonoUs = m_clock->monotonicUs();
+        // Phase 3 (R6): Route accepted assistant PCM to live speaker output!
+        if (m_liveVoiceOutput) {
+            qint64 anchorUs = (receivedAtUs >= 0) ? receivedAtUs : currentTakeUs();
+            m_liveVoiceOutput->enqueueAudio(responseId, pcmBytes, format, anchorUs);
+        }
     }
     return allowPlay;
+}
+
+void ConversationController::onAssistantAudioDone(quint64 callbackRunGen, const QString &responseId) {
+    if (!isVoiceGenValid(callbackRunGen)) {
+        emit lateCallbackFenced(callbackRunGen, QStringLiteral("assistant_audio_done"));
+        return;
+    }
+    if (m_liveVoiceOutput && !responseId.isEmpty()) {
+        m_liveVoiceOutput->markEndOfStream(responseId);
+    }
+}
+
+void ConversationController::onAssistantResponseDone(quint64 callbackRunGen, const QString &responseId) {
+    if (!isVoiceGenValid(callbackRunGen)) {
+        emit lateCallbackFenced(callbackRunGen, QStringLiteral("assistant_response_done"));
+        return;
+    }
+    if (responseId.isEmpty()) return;
+    if (m_responsesWithAudio.contains(responseId)) {
+        if (m_liveVoiceOutput) m_liveVoiceOutput->markEndOfStream(responseId);
+    } else {
+        // Text-only turn: ensure cue is finalized cleanly without waiting on audio sink
+        TranscriptCue c;
+        if (m_timeline && m_timeline->cueById(responseId, c) && !c.isFinal) {
+            qint64 nowUs = currentTakeUs();
+            m_timeline->commitFinalCue(c.cueId, SpeakerRole::Assistant, TrackKind::Rendered,
+                                       c.startUs > 0 ? c.startUs : nowUs,
+                                       std::max(c.endUs, nowUs),
+                                       c.currentText(), c.currentSource(), -1.0, c.language,
+                                       TimingQuality::PlayheadEstimated, {}, c.epochId, responseId);
+            if (m_timeline->cueById(responseId, c)) syncCueToJournal(c);
+            emit cuesUpdated();
+        }
+        if (m_activeResponseId == responseId) m_activeResponseId.clear();
+    }
+}
+
+void ConversationController::handleLivePlaybackStarted(const QString &responseId, qint64 startedAtTakeUs, qint64 latencyUs, bool) {
+    if (m_playout) {
+        m_playout->markPlaybackStarted(responseId, startedAtTakeUs, latencyUs);
+    }
+}
+
+void ConversationController::handleLivePlaybackProgress(const QString &responseId, qint64 consumedNativeFrames, bool) {
+    if (m_playout) {
+        m_playout->commitProgress(responseId, consumedNativeFrames);
+    }
+}
+
+void ConversationController::handleLivePlaybackDrained(const QString &responseId, qint64 consumedNativeFrames, qint64 startedAtTakeUs, bool uncertain) {
+    PlayoutInterval pi = m_playout->finalizePlayback(responseId, consumedNativeFrames, startedAtTakeUs, uncertain, QStringLiteral("completed"));
+    if (m_timeline) {
+        m_timeline->addPlayoutInterval(pi);
+        TranscriptCue cue;
+        if (m_timeline->cueById(responseId, cue)) {
+            const QString txt = cue.currentText();
+            m_timeline->commitFinalCue(responseId, SpeakerRole::Assistant, TrackKind::Rendered,
+                                       pi.renderedStartUs, pi.renderedEndUs,
+                                       txt, cue.currentSource().isEmpty() ? QStringLiteral("sophon") : cue.currentSource(),
+                                       -1.0, cue.language,
+                                       uncertain ? TimingQuality::Uncertain : TimingQuality::PlayheadEstimated,
+                                       {}, pi.epochId, responseId);
+        } else {
+            // Audio-only turn with no transcript text still produces a timed turn (Phase 3)!
+            m_timeline->commitFinalCue(responseId, SpeakerRole::Assistant, TrackKind::Rendered,
+                                       pi.renderedStartUs, pi.renderedEndUs,
+                                       QStringLiteral("(Voice reply — no transcript)"),
+                                       QStringLiteral("sophon"), -1.0, QString(),
+                                       uncertain ? TimingQuality::Uncertain : TimingQuality::PlayheadEstimated,
+                                       {}, pi.epochId, responseId);
+        }
+        if (m_timeline->cueById(responseId, cue)) syncCueToJournal(cue);
+    }
+    m_playout->releaseResponseBuffers(responseId);
+    m_responsesWithAudio.remove(responseId);
+    if (m_activeResponseId == responseId) m_activeResponseId.clear();
+    emit cuesUpdated();
+    emit stateChanged();
+}
+
+void ConversationController::handleLiveOutputError(const QString &responseId, const QString &message) {
+    Q_UNUSED(responseId);
+    // Stop ONLY voice output visibly while keeping healthy local recording & captions alive (Phase 3)!
+    notifyServiceError(ServiceKind::SophonVoice, 0, tr("Speaker output error: %1").arg(message));
 }
 
 void ConversationController::onAssistantCancel(quint64 callbackRunGen,
                                                  const QString &responseId,
                                                  qint64 sinkConsumedFramesAtNativeRate,
-                                                 bool uncertain) {
-    PlayoutInterval pi = m_playout->cancelResponse(responseId, sinkConsumedFramesAtNativeRate, uncertain, QStringLiteral("server_cancel"));
+                                                 bool uncertain,
+                                                 const QString &targetTakeId) {
+    if (!targetTakeId.isEmpty() && targetTakeId != m_takeId) {
+        emit lateCallbackFenced(callbackRunGen, QStringLiteral("assistant_cancel_wrong_take"));
+        return;
+    }
+    qint64 useConsumed = sinkConsumedFramesAtNativeRate;
+    if (m_liveVoiceOutput && m_liveVoiceOutput->activeResponseId() == responseId) {
+        bool outUnc = uncertain;
+        qint64 localConsumed = m_liveVoiceOutput->cancelResponse(responseId, &outUnc);
+        if (sinkConsumedFramesAtNativeRate <= 0) {
+            useConsumed = localConsumed;
+            uncertain = outUnc;
+        }
+    }
+    PlayoutInterval pi = m_playout->cancelResponse(responseId, useConsumed, uncertain, QStringLiteral("server_cancel"));
     m_timeline->addPlayoutInterval(pi);
+    m_playout->releaseResponseBuffers(responseId);
+    m_responsesWithAudio.remove(responseId);
+    if (m_activeResponseId == responseId) m_activeResponseId.clear();
+
     // Find matching cue by responseId and mark interrupted with exact played vs received boundaries
     for (const auto &c : m_timeline->cues()) {
         if (c.responseId == responseId) {
@@ -693,7 +1147,7 @@ void ConversationController::onAssistantCancel(quint64 callbackRunGen,
             break;
         }
     }
-    if (callbackRunGen != m_runGeneration.load()) {
+    if (!isVoiceGenValid(callbackRunGen)) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("assistant_cancel"));
     }
     emit cuesUpdated();
@@ -709,13 +1163,21 @@ void ConversationController::onDraftCaption(quint64 callbackRunGen,
                                             const QString &language,
                                             const QString &epochId,
                                             const QString &responseId) {
-    if (callbackRunGen != m_runGeneration.load()) {
+    const bool valid = (role == SpeakerRole::Me) ? isCaptionsGenValid(callbackRunGen) : isVoiceGenValid(callbackRunGen);
+    if (!valid) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("draft_caption"));
         return;
     }
     m_lastActivityMonoUs = m_clock->monotonicUs();
     TrackKind tk = (role == SpeakerRole::Me) ? TrackKind::Mic : TrackKind::Rendered;
-    m_timeline->updateDraftCue(cueId, role, tk, startUs, endUs, text, source, language, epochId, responseId);
+    qint64 sUs = startUs;
+    qint64 eUs = endUs;
+    if (role == SpeakerRole::Assistant && sUs == 0 && eUs == 0) {
+        qint64 ps = m_playout ? m_playout->playbackStartUs(responseId.isEmpty() ? cueId : responseId) : -1;
+        sUs = (ps >= 0) ? ps : currentTakeUs();
+        eUs = sUs;
+    }
+    m_timeline->updateDraftCue(cueId, role, tk, sUs, eUs, text, source, language, epochId, responseId);
     TranscriptCue cue;
     if (m_timeline->cueById(cueId, cue)) syncCueToJournal(cue);
     emit cuesUpdated();
@@ -734,24 +1196,38 @@ void ConversationController::onFinalCaption(quint64 callbackRunGen,
                                             const QList<WordTiming> &words,
                                             const QString &epochId,
                                             const QString &responseId) {
-    if (callbackRunGen != m_runGeneration.load()) {
+    const bool valid = (role == SpeakerRole::Me) ? isCaptionsGenValid(callbackRunGen) : isVoiceGenValid(callbackRunGen);
+    if (!valid) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("final_caption"));
         return;
     }
     m_lastActivityMonoUs = m_clock->monotonicUs();
     TrackKind tk = (role == SpeakerRole::Me) ? TrackKind::Mic : TrackKind::Rendered;
-    m_timeline->commitFinalCue(cueId, role, tk, startUs, endUs, text, source, confidence, language, tq, words, epochId, responseId);
+    qint64 sUs = startUs;
+    qint64 eUs = endUs;
+    if (role == SpeakerRole::Assistant && sUs == 0 && eUs == 0) {
+        const QString rid = responseId.isEmpty() ? cueId : responseId;
+        qint64 ps = m_playout ? m_playout->playbackStartUs(rid) : -1;
+        qint64 recFrames = m_playout ? m_playout->receivedFrameCount(rid) : 0;
+        AudioFormatSpec fmt = m_playout ? m_playout->formatForResponse(rid) : AudioFormatSpec{};
+        sUs = (ps >= 0) ? ps : currentTakeUs();
+        eUs = (recFrames > 0 && fmt.sampleRateHz > 0)
+            ? (sUs + (recFrames * 1'000'000LL) / fmt.sampleRateHz)
+            : sUs;
+    }
+    m_timeline->commitFinalCue(cueId, role, tk, sUs, eUs, text, source, confidence, language, tq, words, epochId, responseId);
     TranscriptCue cue;
     if (m_timeline->cueById(cueId, cue)) syncCueToJournal(cue);
     emit cuesUpdated();
 }
 
 void ConversationController::onTextStreamStarted(quint64 callbackRunGen, const QString &messageId, const QString &model, const QStringList &contextIds) {
-    if (callbackRunGen != m_runGeneration.load()) {
+    if (!isTextGenValid(callbackRunGen)) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("text_stream_start"));
         return;
     }
     m_textStreaming = true;
+    m_textState = ServiceState::Ready;
     m_activeTextMessageId = messageId;
     if (m_journal) {
         ThreadMessage msg;
@@ -771,7 +1247,7 @@ void ConversationController::onTextStreamStarted(quint64 callbackRunGen, const Q
 }
 
 void ConversationController::onTextStreamDelta(quint64 callbackRunGen, const QString &messageId, const QString &delta) {
-    if (callbackRunGen != m_runGeneration.load()) {
+    if (!isTextGenValid(callbackRunGen)) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("text_stream_delta"));
         return;
     }
@@ -786,12 +1262,13 @@ void ConversationController::onTextStreamDelta(quint64 callbackRunGen, const QSt
 }
 
 void ConversationController::onTextStreamFinished(quint64 callbackRunGen, const QString &messageId, bool interrupted, const QString &error) {
-    if (callbackRunGen != m_runGeneration.load()) {
+    if (!isTextGenValid(callbackRunGen)) {
         emit lateCallbackFenced(callbackRunGen, QStringLiteral("text_stream_finish"));
         return;
     }
     m_textStreaming = false;
     m_waitingTextClose = false;
+    m_textState = ServiceState::Off;
     if (m_journal) {
         ThreadMessage msg;
         if (m_journal->messageById(messageId, msg)) {

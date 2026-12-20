@@ -7,6 +7,7 @@
 #include <QInputMethodEvent>
 #include <QScrollBar>
 #include <QTextLayout>
+#include <QMenu>
 
 namespace OratoV2 {
 
@@ -234,86 +235,108 @@ ChatView::ChatView(QWidget *parent)
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(6);
 
-    // Search & filter bar
-    auto *filterRow = new QHBoxLayout();
+    // Collapsible Search & Filter bar (hidden behind [Search] button by default — Phase 5 / R7!)
+    m_filterContainer = new QWidget(this);
+    auto *filterRow = new QHBoxLayout(m_filterContainer);
+    filterRow->setContentsMargins(0, 0, 0, 0);
     filterRow->setSpacing(6);
-    m_searchEdit = new QLineEdit(this);
+    m_searchEdit = new QLineEdit(m_filterContainer);
     m_searchEdit->setPlaceholderText(tr("Search thread…"));
     filterRow->addWidget(m_searchEdit, 1);
 
-    m_bookmarkFilter = new QCheckBox(tr("★ Bookmarked"), this);
+    m_bookmarkFilter = new QCheckBox(tr("Bookmarked"), m_filterContainer);
     filterRow->addWidget(m_bookmarkFilter);
 
-    m_langFilter = new QComboBox(this);
-    m_langFilter->addItems({"all", "de", "en", "vi"});
+    m_langFilter = new QComboBox(m_filterContainer);
+    m_langFilter->addItem(tr("All languages"), "all");
+    m_langFilter->addItem(tr("German"), "de");
+    m_langFilter->addItem(tr("English"), "en");
+    m_langFilter->addItem(tr("Vietnamese"), "vi");
     filterRow->addWidget(m_langFilter);
 
-    m_tagFilter = new QComboBox(this);
-    m_tagFilter->addItems({"ALL", "G", "N", "P", "S", "V"});
+    m_tagFilter = new QComboBox(m_filterContainer);
+    m_tagFilter->addItem(tr("All tags"), "ALL");
+    m_tagFilter->addItem(tr("Grammar"), "G");
+    m_tagFilter->addItem(tr("Naturalness"), "N");
+    m_tagFilter->addItem(tr("Precision"), "P");
+    m_tagFilter->addItem(tr("Register"), "S");
+    m_tagFilter->addItem(tr("Valid / unusual"), "V");
     filterRow->addWidget(m_tagFilter);
 
-    m_jumpLiveBtn = new QPushButton(tr("Jump to live"), this);
-    m_jumpLiveBtn->setStyleSheet("background: #14323c; color: #5eead4; font-weight: 600; padding: 4px 10px; border-radius: 4px;");
-    filterRow->addWidget(m_jumpLiveBtn);
-    root->addLayout(filterRow);
+    m_filterContainer->hide();
+    root->addWidget(m_filterContainer);
 
-    // Thread list
+    // Thread list (gets the lion's share of vertical space!)
     m_model = new ChatModel(this);
     m_listView = new QListView(this);
     m_listView->setModel(m_model);
     m_listView->setItemDelegate(new ChatBubbleDelegate(m_model, m_listView));
     m_listView->setResizeMode(QListView::Adjust);
     m_listView->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_listView->setMinimumHeight(200);
     m_listView->setStyleSheet("QListView { background: #0c1920; border: 1px solid #1e3d49; border-radius: 8px; outline: none; }");
     root->addWidget(m_listView, 1);
 
-    // Selected bubble action strip
-    auto *actBar = new QWidget(this);
-    actBar->setStyleSheet("background: #10242c; border: 1px solid #204250; border-radius: 6px;");
-    auto *actFlow = new FlowLayout(actBar, 4, 5, 4);
+    // Jump to live appears ONLY when scrolled away from bottom!
+    m_jumpLiveBtn = new QPushButton(tr("↓ Jump to live"), this);
+    m_jumpLiveBtn->setStyleSheet("background: #14323c; color: #5eead4; font-weight: 700; padding: 3px 10px; border-radius: 4px; font-size: 11px;");
+    m_jumpLiveBtn->hide();
+    root->addWidget(m_jumpLiveBtn, 0, Qt::AlignRight);
 
-    m_selLabel = new QLabel(tr("Select a message:"), actBar);
-    m_selLabel->setStyleSheet("color: #94a3b8; font-size: 11px; padding: 0 4px;");
-    actFlow->addWidget(m_selLabel);
+    // Compact Selected-Message Action Bar (hidden until a message is selected!)
+    m_actionBar = new QWidget(this);
+    m_actionBar->setStyleSheet("background: #10242c; border: 1px solid #204250; border-radius: 6px;");
+    auto *actLay = new QHBoxLayout(m_actionBar);
+    actLay->setContentsMargins(6, 3, 6, 3);
+    actLay->setSpacing(5);
+
+    m_selLabel = new QLabel(m_actionBar);
+    m_selLabel->setStyleSheet("color: #94a3b8; font-size: 11px;");
+    actLay->addWidget(m_selLabel, 1);
 
     auto mk = [&](const QString &t) {
-        auto *b = new QPushButton(t, actBar);
-        b->setEnabled(false);
-        b->setStyleSheet("QPushButton { background: #1d3642; color: #e2e8f0; border: 1px solid #305262; border-radius: 4px; padding: 3px 8px; font-size: 11px; } QPushButton:disabled { color: #64748b; }");
-        actFlow->addWidget(b);
+        auto *b = new QPushButton(t, m_actionBar);
+        b->setStyleSheet("QPushButton { background: #1d3642; color: #e2e8f0; border: 1px solid #305262; border-radius: 4px; padding: 2px 8px; font-size: 11px; } QPushButton:disabled { color: #64748b; }");
+        actLay->addWidget(b);
         return b;
     };
-    m_playBtn = mk(tr("Play original"));
-    m_exchangeBtn = mk(tr("Hear exchange"));
-    m_loopBtn = mk(tr("Loop"));
-    m_inspectBtn = mk(tr("Inspect interruption"));
-    m_timelineBtn = mk(tr("Show on timeline"));
-    m_bookmarkBtn = mk(tr("Bookmark ★"));
-    m_editBtn = mk(tr("Edit text"));
-    m_reviewBtn = mk(tr("Review / Corrections"));
-    root->addWidget(actBar);
+    m_playBtn = mk(tr("Play"));
+    m_bookmarkBtn = mk(tr("Bookmark"));
+    m_reviewBtn = mk(tr("Review"));
+    m_moreBtn = mk(tr("More…"));
+    auto *moreMenu = new QMenu(m_moreBtn);
+    m_exchangeAct = moreMenu->addAction(tr("Hear exchange"));
+    m_loopAct = moreMenu->addAction(tr("Loop turn"));
+    m_editAct = moreMenu->addAction(tr("Edit caption text"));
+    m_inspectAct = moreMenu->addAction(tr("Inspect unplayed tail"));
+    m_timelineAct = moreMenu->addAction(tr("Show on timeline"));
+    m_moreBtn->setMenu(moreMenu);
+    m_actionBar->hide();
+    root->addWidget(m_actionBar);
 
-    // Multiline composer
+    // Compact multiline composer
     auto *compBox = new QWidget(this);
-    compBox->setStyleSheet("background: #10242c; border: 1px solid #204250; border-radius: 8px;");
+    compBox->setStyleSheet("background: #10242c; border: 1px solid #204250; border-radius: 7px;");
     auto *compLay = new QVBoxLayout(compBox);
-    compLay->setContentsMargins(8, 8, 8, 8);
-    compLay->setSpacing(6);
+    compLay->setContentsMargins(6, 6, 6, 6);
+    compLay->setSpacing(4);
 
     m_composer = new ComposerEdit(compBox);
+    m_composer->setMinimumHeight(38);
+    m_composer->setMaximumHeight(76);
     compLay->addWidget(m_composer);
 
     auto *compBottom = new QHBoxLayout();
-    m_destLabel = new QLabel(tr("Local note · $0 API (private by default)"), compBox);
+    m_destLabel = new QLabel(tr("Private note · $0"), compBox);
     m_destLabel->setStyleSheet("color: #5eead4; font-size: 11px; font-weight: 600;");
     compBottom->addWidget(m_destLabel, 1);
 
     m_saveNoteBtn = new QPushButton(tr("Save note"), compBox);
-    m_saveNoteBtn->setStyleSheet("background: #059669; color: white; font-weight: 700; padding: 5px 12px; border-radius: 5px;");
+    m_saveNoteBtn->setStyleSheet("background: #059669; color: white; font-weight: 700; padding: 4px 10px; border-radius: 4px; font-size: 11px;");
     compBottom->addWidget(m_saveNoteBtn);
 
     m_askAiBtn = new QPushButton(tr("Ask AI…"), compBox);
-    m_askAiBtn->setStyleSheet("background: #2563eb; color: white; font-weight: 700; padding: 5px 12px; border-radius: 5px;");
+    m_askAiBtn->setStyleSheet("background: #2563eb; color: white; font-weight: 700; padding: 4px 10px; border-radius: 4px; font-size: 11px;");
     compBottom->addWidget(m_askAiBtn);
     compLay->addLayout(compBottom);
 
@@ -322,19 +345,21 @@ ChatView::ChatView(QWidget *parent)
     // Connections
     auto applyFilter = [this]() {
         m_model->setFilter(m_searchEdit->text(), m_bookmarkFilter->isChecked(),
-                           m_langFilter->currentText(), m_tagFilter->currentText());
+                           m_langFilter->currentData().toString(), m_tagFilter->currentData().toString());
     };
     connect(m_searchEdit, &QLineEdit::textChanged, this, applyFilter);
     connect(m_bookmarkFilter, &QCheckBox::toggled, this, applyFilter);
-    connect(m_langFilter, &QComboBox::currentTextChanged, this, applyFilter);
-    connect(m_tagFilter, &QComboBox::currentTextChanged, this, applyFilter);
+    connect(m_langFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), this, applyFilter);
+    connect(m_tagFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), this, applyFilter);
 
     connect(m_listView->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int val) {
         auto *sb = m_listView->verticalScrollBar();
         m_followLive = (val >= sb->maximum() - 12);
+        m_jumpLiveBtn->setVisible(!m_followLive && sb->maximum() > 0);
     });
     connect(m_jumpLiveBtn, &QPushButton::clicked, this, [this]() {
         m_followLive = true;
+        m_jumpLiveBtn->hide();
         m_listView->scrollToBottom();
     });
 
@@ -349,12 +374,12 @@ ChatView::ChatView(QWidget *parent)
         if (selectedMessage(m)) (this->*sig)(m);
     };
     connect(m_playBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::playMessageRequested); });
-    connect(m_exchangeBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::hearExchangeRequested); });
-    connect(m_loopBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::loopMessageRequested); });
-    connect(m_inspectBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::inspectInterruptionRequested); });
-    connect(m_timelineBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::showOnTimelineRequested); });
-    connect(m_editBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::editRequested); });
     connect(m_reviewBtn, &QPushButton::clicked, this, [emitSel]() { emitSel(&ChatView::reviewRequested); });
+    connect(m_exchangeAct, &QAction::triggered, this, [emitSel]() { emitSel(&ChatView::hearExchangeRequested); });
+    connect(m_loopAct, &QAction::triggered, this, [emitSel]() { emitSel(&ChatView::loopMessageRequested); });
+    connect(m_inspectAct, &QAction::triggered, this, [emitSel]() { emitSel(&ChatView::inspectInterruptionRequested); });
+    connect(m_timelineAct, &QAction::triggered, this, [emitSel]() { emitSel(&ChatView::showOnTimelineRequested); });
+    connect(m_editAct, &QAction::triggered, this, [emitSel]() { emitSel(&ChatView::editRequested); });
     connect(m_bookmarkBtn, &QPushButton::clicked, this, [this]() {
         ThreadMessage m;
         if (selectedMessage(m)) emit bookmarkToggled(m.id);
@@ -377,6 +402,17 @@ ChatView::ChatView(QWidget *parent)
 
 void ChatView::setDestinationLabel(const QString &label) {
     m_destLabel->setText(label);
+}
+
+void ChatView::setSearchVisible(bool visible) {
+    if (m_filterContainer) {
+        m_filterContainer->setVisible(visible);
+        if (visible && m_searchEdit) m_searchEdit->setFocus();
+    }
+}
+
+bool ChatView::isSearchVisible() const {
+    return m_filterContainer && m_filterContainer->isVisible();
 }
 
 void ChatView::highlightOverlappingCues(const QStringList &cueIds) {
@@ -422,24 +458,21 @@ bool ChatView::selectedMessage(ThreadMessage &out) const {
 void ChatView::updateActionBar() {
     ThreadMessage m;
     if (!selectedMessage(m)) {
-        m_selLabel->setText(tr("Select a message:"));
-        for (auto *b : {m_playBtn, m_exchangeBtn, m_loopBtn, m_inspectBtn, m_timelineBtn, m_bookmarkBtn, m_editBtn, m_reviewBtn}) {
-            b->setEnabled(false);
-        }
+        m_actionBar->hide();
         return;
     }
     const bool hasAudio = (m.startUs >= 0 && m.endUs > m.startUs);
     const bool interrupted = (m.state == DeliveryState::Interrupted && !m.responseId.isEmpty());
     m_selLabel->setText(QString("%1 · %2").arg(toString(m.role).toUpper(), m.startUs >= 0 ? formatDurationUs(m.startUs) : toString(m.origin)));
     m_playBtn->setEnabled(hasAudio);
-    m_exchangeBtn->setEnabled(hasAudio);
-    m_loopBtn->setEnabled(hasAudio);
-    m_inspectBtn->setEnabled(interrupted);
-    m_timelineBtn->setEnabled(hasAudio);
-    m_bookmarkBtn->setEnabled(true);
-    m_bookmarkBtn->setText(m.bookmarked ? tr("Unbookmark ★") : tr("Bookmark ★"));
-    m_editBtn->setEnabled(!m.cueId.isEmpty());
+    m_bookmarkBtn->setText(m.bookmarked ? tr("Unbookmark") : tr("Bookmark"));
     m_reviewBtn->setEnabled(!m.cueId.isEmpty());
+    m_exchangeAct->setEnabled(hasAudio);
+    m_loopAct->setEnabled(hasAudio);
+    m_inspectAct->setEnabled(interrupted);
+    m_timelineAct->setEnabled(hasAudio);
+    m_editAct->setEnabled(!m.cueId.isEmpty());
+    m_actionBar->show();
 }
 
 } // namespace OratoV2

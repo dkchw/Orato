@@ -97,11 +97,14 @@ To develop or modify the source code:
 # 1. Enter development environment with all Qt6, CMake, and audio dependencies
 nix develop
 
-# 2. Configure & build
-cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+# 2. Configure & build (set -DORATO_ENABLE_CLOUD=OFF for local-only builds without Qt6WebSockets)
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DORATO_ENABLE_CLOUD=ON -DORATO_BUILD_TESTS=ON
 cmake --build build -j$(nproc)
 
-# 3. Launch application
+# 3. Run automated tests (offline/mocked — no real API keys or hardware needed)
+QT_QPA_PLATFORM=offscreen ctest --test-dir build --no-tests=error --output-on-failure -V
+
+# 4. Launch application
 ./build/orato
 ```
 
